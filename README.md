@@ -12,6 +12,20 @@
 
 ---
 
+## 代表项目运行实景预览（AdNexus 智联商务通）
+
+> 无需启动本地容器即可直观查看系统效果；完整 5 张高分屏截图与 10 道面试深挖 Q&A 请查看 [项目详情文档](./adnexus-multi-agent-saas/README.md)。
+
+| 运营总览看板 | 商务谈判 HITL 破底价特批 |
+| :---: | :---: |
+| ![运营总览看板](./adnexus-multi-agent-saas/docs/screenshots/01-dashboard-overview.png) | ![智能商务工作台 HITL](./adnexus-multi-agent-saas/docs/screenshots/02-chat-desk-hitl.png) |
+
+| 独立混合 RAG 实验台（BGE + BM25 + Rerank） | 多 Agent 调度与 LLMOps 可观测中心 |
+| :---: | :---: |
+| ![知识库与混合 RAG](./adnexus-multi-agent-saas/docs/screenshots/03-knowledge-hybrid-rag.png) | ![多 Agent LLMOps 中枢](./adnexus-multi-agent-saas/docs/screenshots/04-orchestrator-llmops.png) |
+
+---
+
 ## 快速查阅
 
 - 进入单个项目目录查看完整架构图、ADR 权衡说明与 Docker Compose 启动方式：[`./adnexus-multi-agent-saas/README.md`](./adnexus-multi-agent-saas/README.md)

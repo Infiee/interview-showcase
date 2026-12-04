@@ -51,6 +51,23 @@ flowchart TB
     Eval --> OTel
 ```
 
+### 运行效果实景截图（Live Local Demo）
+
+> 以下均为本机 Docker Compose 全栈启动后（PostgreSQL 18 + Milvus 3.0.5 + Redis 8 + Langfuse v4 + DeepSeek + SiliconFlow `bge-m3`）的真实渲染截图：
+
+#### 1. 运营总览看板 & 商务谈判 HITL 破底价人工特批
+| 运营总览看板（14 天投放消耗 / 净毛利趋势与风控告警流） | 智能商务工作台（LangGraph `interrupt()` 冻结状态机与主管特批） |
+| :---: | :---: |
+| ![运营总览看板](./docs/screenshots/01-dashboard-overview.png) | ![智能商务工作台 HITL 特批](./docs/screenshots/02-chat-desk-hitl.png) |
+
+#### 2. 独立混合 RAG 实验台 & 多 Agent LLMOps 可观测中枢
+| 混合 RAG 中心（三阶段耗时瀑布 + `[1][2]` 角标溯源 + 白盒打分） | 多 Agent 调度中枢（实时余额 / Token 拆解 / 协作拓扑 / 故障演练） |
+| :---: | :---: |
+| ![知识库与混合 RAG 中心](./docs/screenshots/03-knowledge-hybrid-rag.png) | ![多 Agent 调度与可观测中心](./docs/screenshots/04-orchestrator-llmops.png) |
+
+#### 3. 投放报表、异常流量注入与结算核减对账
+![投放报表与结算核对](./docs/screenshots/05-reports-risk-monitor.png)
+
 ---
 
 ## 二、 商务谈判 HITL 与护栏核心时序
