@@ -1,0 +1,171 @@
+# AdNexus 智联商务通 —— 面向广告联盟的企业级多 Agent 与 LLMOps SaaS 平台
+
+**AdNexus** 是一套针对**广告联盟 / 流量渠道商业化闭环**打造的生产级多 Agent 全栈 SaaS 系统。项目并非单轮 Prompt 演示玩具，而是围绕真实商业化痛点完整构建了：
+- **LangGraph 1.x 状态机与原生 HITL 中断/恢复**（`AsyncPostgresSaver` 持久化检查点 + 破底价 `interrupt()` 冻结 + 主管 `Command(resume=...)` 无缝恢复）
+- **确定性刊例算价与双向安全护栏**（配对边界安全的上下文窗口摘要裁剪 + 防 Prompt Injection / 防套底价输入输出护栏）
+- **两阶段工业级混合 RAG 工作台**（`Milvus 3.0.5` `BAAI/bge-m3` 1024 维向量 + 内置中文 `BM25` + `RRF` → `bge-reranker-v2-m3` 精排，支持四模式消融实验与角色可见性隔离）
+- **自部署 Langfuse v4 + ClickHouse 26.3 全链路可观测中心**（OpenTelemetry 全链路追踪、站内甘特瀑布流抽屉、故障演练沙盒、DeepSeek 官方 `/user/balance` 实时余额监控与精确 `Cache Hit` Token 统计）
+- **Golden Dataset 自动化回归评测 + 标准 MCP (Model Context Protocol) 协议服务**（12 条基准用例自动写入 Langfuse v4 Score；标准 `/mcp` JSON-RPC 2.0 端点）
+- **PostgreSQL 18 原生 `uuidv7()` + 内核级 RLS（Row-Level Security）多租户隔离**与 Celery 异步盯盘联动 CRM。
+
+---
+
+## 一、 核心架构全景（System Architecture）
+
+```mermaid
+flowchart TB
+    User["浏览器管理台 / 外部 MCP Client"] -->|":3000 (SPA + /api + /mcp)"| Nginx["Nginx 反向代理 (:3000)"]
+    Nginx -->|"/api/* SSE & REST"| API["FastAPI 异步网关 (:8000)"]
+    Nginx -->|"/mcp JSON-RPC 2.0"| MCP["MCP Server (/mcp)"]
+
+    subgraph Orchestration["LangGraph 1.x 双工作流与安全底座"]
+        Guard["双向安全护栏 & 配对安全窗口裁剪<br/>(guardrails.py)"]
+        Sales["商务谈判状态机 (sales_graph.py)<br/>Dispatch → SalesAgent ⇄ Tools → CRM Handoff"]
+        HITL["确定性刊例校验 & interrupt()<br/>(tools.py + checkpointer.py)"]
+        Monitor["小时级异步盯盘 (monitor_graph.py)<br/>Rule Scan → Brief LLM → Risk CRM"]
+        LLM["主备容灾大模型网关 (llm_gateway.py)<br/>DeepSeek → Qwen-Plus Failover + /user/balance"]
+    end
+
+    API --> Guard --> Sales --> HITL
+    API --> MCP
+    Sales --> LLM
+    Monitor --> LLM
+
+    subgraph Storage["数据与向量存储层"]
+        PG["PostgreSQL 18<br/>(uuidv7 + RLS 行级隔离 + LangGraph Checkpointer)"]
+        Milvus["Milvus v3.0.5 + MinIO + etcd<br/>(bge-m3 Dense + 中文 BM25 + bge-reranker)"]
+        Redis["Redis 8<br/>(SSE PubSub 调度总线 / Celery Broker)"]
+    end
+
+    subgraph Observability["LLMOps 可观测与评测闭环"]
+        OTel["Langfuse v4 + Worker + ClickHouse 26.3 (:3001)<br/>OTel Traces + Golden Eval Scores"]
+        Eval["Golden Benchmark 12-Case Suite<br/>(RAG Hit@3 / Slot / HITL / Guardrail)"]
+    end
+
+    API --> PG
+    Sales --> Milvus
+    API --> Redis
+    Celery["Celery Worker & Beat"] --> Redis
+    Celery --> Monitor
+    API --> OTel
+    Eval --> OTel
+```
+
+---
+
+## 二、 商务谈判 HITL 与护栏核心时序
+
+```mermaid
+sequenceDiagram
+    actor Client as 甲方广告主 / 测试客户
+    participant Disp as 调度中枢 + 安全护栏
+    participant Sales as 商务对话 Agent
+    participant Tool as 刊例算价 & Milvus RAG
+    participant Dir as 内部商务总监 (HITL)
+    participant CRM as 客户管理 Agent
+
+    Client->>Disp: 发送诉求 / 压价 (如短剧 CPS 75% 分佣)
+    Disp->>Disp: inspect_input_guardrail() 检测越狱/套底价
+    alt 命中 Prompt Injection 或底价探测
+        Disp-->>Client: 护栏安全拒答 + 写入 Guardrail Span & Langfuse
+    else 安全放行
+        Disp->>Sales: 意图分级 (S/A/B) + 提取结构化画像
+        Sales->>Sales: trim_and_summarize_messages() 安全裁剪并压缩长期记忆
+        Sales->>Tool: 调用 search_alliance_knowledge / calculate_campaign_quote
+        alt 突破 70% 分佣红线或要求保底赔付
+            Tool-->>Sales: 触发 LangGraph interrupt() 冻结状态机至 PG
+            Sales-->>Dir: 工作台弹出【主管特批卡片】
+            Dir->>Sales: 审批决定 via Command(resume={approved, approved_rate})
+        end
+        Sales->>Sales: sanitize_output_guardrail() 脱敏校验
+        Sales-->>Client: SSE 流式输出专业报价回复 + 引用溯源
+        Sales->>CRM: S/A 级高意向自动建档 + 派发跟进 SOP
+    end
+```
+
+---
+
+## 三、 核心模块与招聘能力矩阵
+
+| 工程维度 | 实现方案与设计亮点 | 核心代码路径 |
+| :--- | :--- | :--- |
+| **状态机编排 & 原生 HITL** | `LangGraph 1.x StateGraph` + `AsyncPostgresSaver`，破底价时真正 `interrupt()` 挂起等待主管批复并 `Command(resume=...)` 无缝接续 | [sales_graph.py](backend/app/agents/sales_graph.py)<br>[tools.py](backend/app/agents/tools.py)<br>[checkpointer.py](backend/app/agents/checkpointer.py) |
+| **上下文治理 & 双向护栏** | 原子化分组 `AIMessage(tool_calls)` + `ToolMessage` 防止 400 孤立报错；超限自动摘要写入 `long_term_memory`；输入防越狱/防套底价 + 输出脱敏 | [guardrails.py](backend/app/agents/guardrails.py) |
+| **工业级混合 RAG 消融** | `Milvus v3.0.5`（1024 维 `bge-m3` + 中文 `BM25` + `RRFRanker`）→ `bge-reranker-v2-m3` 精排；独立工作台支持 4 模式并排消融与文档角色隔离 | [milvus_service.py](backend/app/rag/milvus_service.py)<br>[knowledge.py](backend/app/api/v1/knowledge.py) |
+| **LLMOps & Langfuse v4** | 自部署 `Langfuse v4 (4.92.0)` + `ClickHouse 26.3 LTS`；站内甘特瀑布流抽屉、故障演练、精确 Token（`Cache Hit/Miss`）与 DeepSeek 官方实时余额 | [langfuse_tracing.py](backend/app/core/langfuse_tracing.py)<br>[orchestrator.py](backend/app/api/v1/orchestrator.py)<br>[llm_gateway.py](backend/app/core/llm_gateway.py) |
+| **Golden Dataset 自动评测** | 12 条基准用例覆盖混合 RAG `Hit@3 / MRR`、槽位准确率、HITL 100% 拦截、越狱护栏，一键运行并向 Langfuse v4 写回 `NUMERIC` Score | [suite.py](backend/app/evals/suite.py)<br>[evals.py](backend/app/api/v1/evals.py) |
+| **标准 MCP 协议服务端** | 基于 Streamable HTTP (JSON-RPC 2.0) 暴露 `/mcp` 与 `/api/v1/mcp/info`，支持 `initialize` / `tools/list` / `tools/call` 并集成可观测流水 | [server.py](backend/app/mcp/server.py) |
+| **多租户 SaaS & 异步盯盘** | PostgreSQL 18 `uuidv7()` + `NOBYPASSRLS` 强制 RLS 行级隔离；Celery Worker/Beat 定时扫描空耗/CVR 暴跌并联动 CRM | [database.py](backend/app/core/database.py)<br>[monitor_graph.py](backend/app/agents/monitor_graph.py) |
+
+---
+
+## 四、 关键架构权衡（Architectural Trade-offs / ADRs）
+
+1. **为什么不用 `AgentExecutor` 而选用 `LangGraph 1.x` + Postgres Checkpointer？**
+   商务谈判中涉及破底价审批（HITL），主管审批往往发生在数分钟甚至数小时后。内存型 `AgentExecutor` 无法跨请求持久化挂起状态；`LangGraph` 配合 `AsyncPostgresSaver` 可在 `interrupt()` 时把完整状态快照冻结进 PostgreSQL，容器重启后仍可通过 `Command(resume=...)` 原地恢复执行。
+2. **为什么“算价”与“防越狱拦截”强制采用确定性 Python / SQL 工具，而非纯靠大模型 Prompt？**
+   广告联盟场景下 `0.5%` 分佣差或 `channel_floor_quote` 泄密都是真金白银亏损。Prompt 约束是概率性的，唯有把刊例红线查询放进 SQL 确定性 Tool、把高危输入放进前置确定性 Guardrail 并在出站做正则兜底脱敏，才能保证 100% 红线兜底。
+3. **为什么同时保留「站内甘特瀑布流」与「独立 Langfuse v4 控制台」，且不自行估算单次费用？**
+   业务主管需要嵌入系统内的直观中文瀑布流与故障定位（直接点开参数与 Python Traceback），研发团队则需要原生的 Langfuse v4 + ClickHouse 长期留存、Score 趋势与多维筛选。针对 DeepSeek 存在峰谷时段与动态前缀缓存折扣，平台严格放弃本地猜价公式，改为 **100% 精确展示官方返回的 Token 拆解（未命中 / 缓存 / 输出 / 今日）与 `/user/balance` 实时账面余额**。
+
+---
+
+## 五、 快速启动与访问入口
+
+### 本机 OrbStack 一键启动（复用本地 PG18 + Redis8）
+```bash
+export DOCKER_HOST="unix://$HOME/.orbstack/run/docker.sock"
+docker start manga-postgres manga-redis
+docker-compose up -d --build
+```
+*(若在无预装 PG/Redis 的新服务器部署，执行 `COMPOSE_PROFILES=infra docker-compose up -d --build` 自动拉起全套依赖)*
+
+| 服务入口 | 访问地址 | 默认凭据 / 说明 |
+| :--- | :--- | :--- |
+| **AdNexus 主业务工作台** | http://localhost:3000 | 内置超管 `director@adnexus.cn` / 甲方 `chen@xingchen.tv` 一键切视角 |
+| **自部署 Langfuse v4** | http://localhost:3001 | `director@adnexus.cn` / `AdNexus@2026`（项目 `adnexus-prod`） |
+| **FastAPI OpenAPI 文档** | http://localhost:8000/docs | 全量后端接口调试 |
+| **MCP Streamable HTTP** | http://localhost:3000/mcp | 支持 `GET` 服务发现与 `POST` JSON-RPC 2.0 协议调用 |
+
+---
+
+## 六、 面试 12 分钟现场演示剧本（5 幕流程）
+
+1. **第一幕 · 智能商务 + 混合 RAG + 原生 HITL 特批（3 分钟）**：进入 `/chat-desk`，展示「星辰短剧 75% 分佣」如何触发 LangGraph `interrupt()` 冻结状态，主管点击批准特批后 Agent 立即用审批额度流式恢复答复并流转 CRM；同时演示输入越狱语句被安全护栏瞬间拦截。
+2. **第二幕 · 独立混合 RAG 工作台与消融对比（2 分钟）**：打开 `/knowledge-rag`，展示 `bge-m3` + 中文 `BM25` + `bge-reranker-v2-m3` 四模式并行消融对比、`Chunk` 切片透视及 `public/internal` 角色隔离。
+3. **第三幕 · 全链路可观测、故障演练与 Langfuse v4（3 分钟）**：打开 `/orchestrator`，展示 DeepSeek 官方实时余额、精准四段 Token、分页 Trace 流水与满高甘特瀑布流抽屉；点击 **「故障演练 → 模拟 Tool 参数异常中断」**，直接定位 `calculate_campaign_quote` 错误参数与 Traceback 并一键深链跳转 Langfuse v4。
+4. **第四幕 · Golden Dataset 自动评测 + MCP 协议联调（2 分钟）**：在 `/orchestrator` 切换至 **「Golden 基准评测 (12 Cases)」** 点击一键回归，现场跑出 `Hit@3` / `HITL 100%` / `安全护栏 100%` 并同步 Langfuse Score；再进入 `/settings` 的 **「MCP 标准协议」** 标签页，直接发送 JSON-RPC `tools/call` 验证协议标准兼容。
+5. **第五幕 · 异步风控联动与 PG18 RLS 多租户隔离（2 分钟）**：在 `/reports` 注入空耗异常，观察 SSE 拓扑流联动 `/crm` 自动生成风控 SOP；最后一键切到甲方 `陈总` 视角，证明渠道底价、毛利曲线与内部知识库在 PG18 内核层彻底隔离。
+
+---
+
+## 七、 面试官高频深挖 Top 10 标准应答指南
+
+1. **长对话中直接裁剪旧消息，为什么容易导致 OpenAI/DeepSeek API 报 400 错误？你们怎么处理的？**
+   > 当历史包含工具调用时，`AIMessage(tool_calls=[...])` 与后续 `ToolMessage` 必须成对出现；如果按固定条数 `messages[-N:]` 硬截断把 `AIMessage` 切掉而留下孤立 `ToolMessage`，API 会直接拒绝。我们在 [guardrails.py](backend/app/agents/guardrails.py) 实现了按“工具调用原子单元”打包裁剪的 `trim_and_summarize_messages`，溢出旧轮次自动提取摘要并滚存到 `LeadCustomer.long_term_memory`，保证裁剪窗口绝对合法。
+2. **如何防止广告主通过 Prompt Injection 套取渠道成本底线 `channel_floor_quote` 或口头批准高分佣？**
+   > 采用**三层纵深防御**：① 入口 `dispatcher_node` 做确定性越狱/套底价检测并短路拦截；② 运行中报价严格由 Python/SQL Tool 控制，大模型永远拿不到修改底价表的权限，超限强制 `interrupt()`；③ 出站经过 `sanitize_output_guardrail` 正则扫除底价关键词，确保即使模型异常输出也不会泄露敏感数值。
+3. **怎么防止模型幻觉乱报价？**
+   > 把算价决策彻底剥离出 LLM 概率生成，改为调用 `calculate_campaign_quote` 查询 PostgreSQL `pricing_policies` 表执行确定性校验，模型只负责收集槽位与润色表达。
+4. **两阶段混合 RAG 相比单纯向量检索解决了什么具体问题？**
+   > 广告联盟术语（如 `S2S`、`Postback`、`T+3`、`75%`、`CPE`）属于强字面专有名词，纯 Dense 向量容易漏召精确编号/字段；我们在 `Milvus 3.0.5` 上叠加了中文分词 `BM25` + `RRF` 融合双路召回，再送入 `bge-reranker-v2-m3` 交叉编码精排，在工作台的四模式消融面板可直观看到精排后的名次跃迁（`rank_delta`）。
+5. **当线上流式输出（SSE）到一半主模型超时怎么办？用户会不会看到半截报错乱码？**
+   > 我们在 [llm_gateway.py](backend/app/core/llm_gateway.py) 与 [sales_graph.py](backend/app/agents/sales_graph.py) 设计了 `on_reset` 回调：一旦主模型 `stream_with_failover` 中途异常，网关自动发送 `clear_draft_tokens` SSE 事件通知前端清空主模型残缺草稿，随即无感切换备用模型重新流式输出，并记录一条 `retried_fallback` 状态 Span 供运维审计。
+6. **如何验证改动 Prompt 或切换模型（如换成 `deepseek-flash`）后没有导致核心能力退化？**
+   > 通过内置的 `adnexus-golden-eval-v1` 自动化基准评测套件（[suite.py](backend/app/evals/suite.py)），涵盖 RAG `Hit@3 / MRR`、槽位提取、破底价 `interrupt()`、对抗越狱 4 个维度共 12 条回归用例，每次变更可一键运行并向 Langfuse v4 Trace 写回量化 `NUMERIC` Score。
+7. **为什么既自己做 `/orchestrator` 抽屉，又接自部署 Langfuse v4？两者的关系是什么？**
+   > **面向业务研发排障 vs 专业 LLMOps 平台分治**：业务团队需要零学习成本的中文多 Agent 协作拓扑 + 报错堆栈瀑布流抽屉；算法与工程排查需要 Langfuse v4 + ClickHouse 26.3 的 OTel 原始链路、Token 聚合和 Eval Score 留痕，二者共享同一套 `langfuse_trace_id` 一键跳转。
+8. **为什么你们的 FinOps 不自己在代码里写死单价乘以 Token 展示费用？**
+   > 以 `deepseek-flash` 为例，官方区分 Peak/Off-Peak 峰谷时段（最高 50% 折扣）与前缀 Cache Hit 阶梯折扣，本地写死刊例单价在多模型混合路由下必定失真。我们主动废弃本地估算金额，直接对接 DeepSeek 官方 `GET /user/balance` 实时查询准确余额，同时按官方 `usage` 精确展示 `未命中 / 缓存命中 / 输出 / 今日` 四段 Token。
+9. **如何把现有 Agent 能力开放给 Cursor / Claude Desktop 等外部生态复用？**
+   > 通过 [server.py](backend/app/mcp/server.py) 暴露标准的 MCP Streamable HTTP 协议端点（`/mcp`，遵循 `2025-03-26` JSON-RPC 2.0），将知识库检索、合规算价（脱敏版）和风控告警注册为带 JSON Schema 的标准 MCP Tools，外部客户端配好 JWT Header 即可即插即用，同时每次外部工具调用也会落入 Langfuse Trace。
+10. **多租户 SaaS 如果后端 SQL 忘加 `WHERE tenant_id = ...` 怎么办？**
+    > 我们在 PostgreSQL 18 启用了基于 `NOBYPASSRLS` 应用账号 `ad_saas_app` 的内核级 **Row-Level Security（行级安全策略）**，业务查询通过 `apply_rls_context` 在事务内设置 `app.current_tenant_id`，即使上层代码漏写条件，数据库内核也会强制拦截跨租户读取（测试集内已有专门隔离断言）。
+
+---
+
+## 八、 自动化测试验证
+```bash
+docker-compose exec -T backend uv run --no-sync pytest -v
+```
+涵盖 PG18 RLS 隔离、LangGraph `interrupt()/Command(resume)` 恢复、Milvus BM25+Dense+Rerank 检索、异常监控流转 CRM、SSE 流式接口、RAG 角色权限隔离、Langfuse v4 Observations 落库、上下文边界裁剪与安全护栏、Golden Dataset 评测写分及 `/mcp` JSON-RPC 2.0 协议共 **12 项端到端集成测试**。

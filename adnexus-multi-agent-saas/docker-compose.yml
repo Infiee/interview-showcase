@@ -1,0 +1,347 @@
+x-milvus-image: &milvus-image milvusdb/milvus:v3.0.5
+
+x-langfuse-env: &langfuse-env
+  NODE_ENV: "production"
+  DATABASE_URL: postgresql://${POSTGRES_USER:-manga}:${POSTGRES_PASSWORD:-manga}@${POSTGRES_HOST:-host.docker.internal}:${POSTGRES_PORT:-5432}/langfuse
+  DIRECT_URL: postgresql://${POSTGRES_USER:-manga}:${POSTGRES_PASSWORD:-manga}@${POSTGRES_HOST:-host.docker.internal}:${POSTGRES_PORT:-5432}/langfuse
+  SALT: adnexus-langfuse-salt-2026
+  ENCRYPTION_KEY: a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90
+  NEXTAUTH_SECRET: adnexus-langfuse-nextauth-secret-2026
+  NEXTAUTH_URL: http://localhost:3001
+  TELEMETRY_ENABLED: "false"
+  CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+  CLICKHOUSE_URL: http://clickhouse:8123
+  CLICKHOUSE_USER: clickhouse
+  CLICKHOUSE_PASSWORD: clickhouse
+  CLICKHOUSE_CLUSTER_ENABLED: "false"
+  REDIS_CONNECTION_STRING: redis://${REDIS_HOST:-host.docker.internal}:${REDIS_PORT:-6379}/4
+  LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_EVENT_UPLOAD_REGION: us-east-1
+  LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: minioadmin
+  LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: minioadmin
+  LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://minio:9000
+  LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+  LANGFUSE_S3_EVENT_UPLOAD_PREFIX: events/
+  LANGFUSE_S3_MEDIA_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_MEDIA_UPLOAD_REGION: us-east-1
+  LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: minioadmin
+  LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: minioadmin
+  LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: http://minio:9000
+  LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: "true"
+  LANGFUSE_S3_MEDIA_UPLOAD_PREFIX: media/
+  LANGFUSE_S3_BATCH_EXPORT_ENABLED: "true"
+  LANGFUSE_S3_BATCH_EXPORT_BUCKET: langfuse
+  LANGFUSE_S3_BATCH_EXPORT_PREFIX: exports/
+  LANGFUSE_S3_BATCH_EXPORT_REGION: us-east-1
+  LANGFUSE_S3_BATCH_EXPORT_ENDPOINT: http://minio:9000
+  LANGFUSE_S3_BATCH_EXPORT_EXTERNAL_ENDPOINT: http://localhost:9000
+  LANGFUSE_S3_BATCH_EXPORT_ACCESS_KEY_ID: minioadmin
+  LANGFUSE_S3_BATCH_EXPORT_SECRET_ACCESS_KEY: minioadmin
+  LANGFUSE_S3_BATCH_EXPORT_FORCE_PATH_STYLE: "true"
+
+services:
+  # ============================================================
+  # 1. 可选内置数据库基础设施（用于云服务器一键部署）
+  #    本地开发复用 OrbStack 的 PG18 + Redis8，默认不拉起；
+  #    服务器部署时执行：COMPOSE_PROFILES=infra docker-compose up -d --build
+  # ============================================================
+  postgres:
+    image: postgres:18-alpine
+    container_name: adnexus-postgres
+    profiles: ["infra"]
+    environment:
+      TZ: Asia/Shanghai
+      POSTGRES_USER: ${POSTGRES_USER:-manga}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-manga}
+      POSTGRES_DB: ${POSTGRES_DB:-ad_alliance_saas}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - ./volumes/postgres:/var/lib/postgresql/18/docker
+      - ./docker/postgres/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-manga} -d ${POSTGRES_DB:-ad_alliance_saas}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:8-alpine
+    container_name: adnexus-redis
+    profiles: ["infra"]
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - ./volumes/redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  # ============================================================
+  # 2. 官方 Milvus v3.0.5 Standalone 部署拓扑
+  #    参考：https://milvus.io/docs/zh/install_standalone-docker-compose.md
+  #    说明：将原一次性 milvus-volume-init 权限初始化内联进 standalone 启动入口，
+  #    初始化后立即通过 runuser 降权为非 root 的 milvus(999:999) 运行，
+  #    避免 OrbStack / Docker Desktop 列表长期残留 Exited(0) 的灰色停止容器。
+  # ============================================================
+  etcd:
+    container_name: milvus-etcd
+    image: quay.io/coreos/etcd:v3.5.25
+    environment:
+      - ETCD_AUTO_COMPACTION_MODE=revision
+      - ETCD_AUTO_COMPACTION_RETENTION=1000
+      - ETCD_QUOTA_BACKEND_BYTES=4294967296
+      - ETCD_SNAPSHOT_COUNT=50000
+    volumes:
+      - ${DOCKER_VOLUME_DIRECTORY:-.}/volumes/etcd:/etcd
+    command: etcd -advertise-client-urls=http://etcd:2379 -listen-client-urls http://0.0.0.0:2379 --data-dir /etcd
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+    restart: unless-stopped
+
+  minio:
+    container_name: milvus-minio
+    image: milvusdb/minio:RELEASE.2024-12-18T13-15-44Z
+    environment:
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+    ports:
+      - "9001:9001"
+      - "9000:9000"
+    volumes:
+      - ${DOCKER_VOLUME_DIRECTORY:-.}/volumes/minio:/minio_data
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        (until mc alias set local http://127.0.0.1:9000 minioadmin minioadmin >/dev/null 2>&1; do sleep 1; done; mc mb --ignore-existing local/langfuse >/dev/null 2>&1) &
+        exec /usr/bin/docker-entrypoint.sh minio server /minio_data --console-address ":9001"
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+    restart: unless-stopped
+
+  standalone:
+    container_name: milvus-standalone
+    image: *milvus-image
+    user: "0:0"
+    entrypoint:
+      - /tini
+      - --
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        uid="$$(id -u milvus)"
+        gid="$$(id -g milvus)"
+        marker="/var/lib/milvus/.milvus-volume-owner-$${uid}-$${gid}"
+        if [ ! -e "$${marker}" ]; then
+          echo "Preparing /var/lib/milvus for $${uid}:$${gid}"
+          chown -R "$${uid}:$${gid}" /var/lib/milvus
+          touch "$${marker}"
+          chown "$${uid}:$${gid}" "$${marker}"
+        fi
+        exec runuser -u milvus -- milvus run standalone
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      MINIO_REGION: us-east-1
+      ETCD_ENDPOINTS: etcd:2379
+      MINIO_ADDRESS: minio:9000
+    volumes:
+      - ${DOCKER_VOLUME_DIRECTORY:-.}/volumes/milvus:/var/lib/milvus
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 30s
+      start_period: 90s
+      timeout: 20s
+      retries: 5
+    ports:
+      - "19530:19530"
+      - "9091:9091"
+    depends_on:
+      etcd:
+        condition: service_started
+      minio:
+        condition: service_started
+    restart: unless-stopped
+
+  # ============================================================
+  # 2.5 企业级 LLMOps 全链路可观测平台：Langfuse v4 + ClickHouse 26.3 LTS
+  #      复用现有 PostgreSQL 18 (langfuse 库)、Redis 8 (DB 4) 与 MinIO (langfuse 桶)
+  # ============================================================
+  clickhouse:
+    container_name: adnexus-clickhouse
+    image: clickhouse/clickhouse-server:26.3.62.3
+    mem_limit: 2560m
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: clickhouse
+      CLICKHOUSE_PASSWORD: clickhouse
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    volumes:
+      - ${DOCKER_VOLUME_DIRECTORY:-.}/volumes/clickhouse:/var/lib/clickhouse
+      - ./docker/clickhouse/low-mem.xml:/etc/clickhouse-server/config.d/low-mem.xml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:8123/ping || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  langfuse-worker:
+    container_name: adnexus-langfuse-worker
+    image: langfuse/langfuse-worker:4
+    mem_limit: 1280m
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    environment:
+      <<: *langfuse-env
+      NODE_OPTIONS: "--max-old-space-size=960"
+    restart: unless-stopped
+
+  langfuse-web:
+    container_name: adnexus-langfuse-web
+    image: langfuse/langfuse:4
+    mem_limit: 1792m
+    ports:
+      - "3001:3000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    environment:
+      <<: *langfuse-env
+      HOSTNAME: "0.0.0.0"
+      PORT: "3000"
+      NODE_OPTIONS: "--max-old-space-size=1280"
+      LANGFUSE_INIT_ORG_ID: adnexus-org
+      LANGFUSE_INIT_ORG_NAME: AdNexus
+      LANGFUSE_INIT_PROJECT_ID: adnexus-prod
+      LANGFUSE_INIT_PROJECT_NAME: AdNexus Multi-Agent SaaS
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: pk-lf-adnexus-local-2026
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: sk-lf-adnexus-local-secret-2026
+      LANGFUSE_INIT_USER_EMAIL: director@adnexus.cn
+      LANGFUSE_INIT_USER_NAME: 林总监
+      LANGFUSE_INIT_USER_PASSWORD: AdNexus@2026
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/public/health > /dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 60s
+    restart: unless-stopped
+
+  # ============================================================
+  # 3. 业务核心：FastAPI 多Agent后端 + Celery Worker/Beat + React 前端
+  # ============================================================
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: adnexus-backend
+    env_file:
+      - .env
+    environment:
+      MILVUS_URI: http://standalone:19530
+      LANGFUSE_BASE_URL: http://langfuse-web:3000
+      LANGFUSE_PUBLIC_BASE_URL: http://localhost:3001
+      LANGFUSE_PROJECT_ID: adnexus-prod
+      LANGFUSE_PUBLIC_KEY: pk-lf-adnexus-local-2026
+      LANGFUSE_SECRET_KEY: sk-lf-adnexus-local-secret-2026
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "8000:8000"
+    depends_on:
+      standalone:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8000/api/v1/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
+    restart: unless-stopped
+
+  celery-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: adnexus-celery-worker
+    command: ["uv", "run", "celery", "-A", "app.tasks.celery_app:celery_app", "worker", "--loglevel=info", "--concurrency=2"]
+    env_file:
+      - .env
+    environment:
+      MILVUS_URI: http://standalone:19530
+      LANGFUSE_BASE_URL: http://langfuse-web:3000
+      LANGFUSE_PUBLIC_BASE_URL: http://localhost:3001
+      LANGFUSE_PROJECT_ID: adnexus-prod
+      LANGFUSE_PUBLIC_KEY: pk-lf-adnexus-local-2026
+      LANGFUSE_SECRET_KEY: sk-lf-adnexus-local-secret-2026
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+  celery-beat:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: adnexus-celery-beat
+    command: ["uv", "run", "celery", "-A", "app.tasks.celery_app:celery_app", "beat", "--loglevel=info"]
+    env_file:
+      - .env
+    environment:
+      MILVUS_URI: http://standalone:19530
+      LANGFUSE_BASE_URL: http://langfuse-web:3000
+      LANGFUSE_PUBLIC_BASE_URL: http://localhost:3001
+      LANGFUSE_PROJECT_ID: adnexus-prod
+      LANGFUSE_PUBLIC_KEY: pk-lf-adnexus-local-2026
+      LANGFUSE_SECRET_KEY: sk-lf-adnexus-local-secret-2026
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: adnexus-frontend
+    ports:
+      - "3000:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/ > /dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+
+networks:
+  default:
+    name: adnexus-net
