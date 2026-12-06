@@ -111,6 +111,7 @@ async def init_db_and_rls() -> None:
                 ALTER TABLE agent_dispatch_logs ADD COLUMN IF NOT EXISTS input_payload JSONB;
                 ALTER TABLE agent_dispatch_logs ADD COLUMN IF NOT EXISTS output_payload JSONB;
                 ALTER TABLE agent_dispatch_logs ADD COLUMN IF NOT EXISTS error_detail JSONB;
+                ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS status VARCHAR(24) NOT NULL DEFAULT 'completed';
                 """
             )
         )

@@ -49,6 +49,9 @@ class ChatMessage(Base, UUID7Mixin, TimestampMixin):
     content: Mapped[str] = mapped_column(Text, nullable=False)
     tool_calls: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONB, nullable=True)
     citations: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONB, nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(24), default="completed", server_default="completed", nullable=False
+    )  # completed | stopped | error
 
 
 class AgentDispatchLog(Base, UUID7Mixin, TimestampMixin):

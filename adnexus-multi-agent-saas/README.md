@@ -107,6 +107,7 @@ sequenceDiagram
 | 工程维度 | 实现方案与设计亮点 | 核心代码路径 |
 | :--- | :--- | :--- |
 | **状态机编排 & 原生 HITL** | `LangGraph 1.x StateGraph` + `AsyncPostgresSaver`，破底价时真正 `interrupt()` 挂起等待主管批复并 `Command(resume=...)` 无缝接续 | [sales_graph.py](backend/app/agents/sales_graph.py)<br>[tools.py](backend/app/agents/tools.py)<br>[checkpointer.py](backend/app/agents/checkpointer.py) |
+| **流式断线重连 & 停/重控制** | `StreamRunManager` 后台任务解耦 + Redis Streams `after_id` 游标回放续流 + 会话级 `409` 互斥锁 + 显式 `/stop` 与 `/regenerate/stream`（配对安全修复悬空 `tool_calls`） | [stream_manager.py](backend/app/agents/stream_manager.py)<br>[chat.py](backend/app/api/v1/chat.py)<br>[index.tsx](frontend/src/features/chat-desk/index.tsx) |
 | **上下文治理 & 双向护栏** | 原子化分组 `AIMessage(tool_calls)` + `ToolMessage` 防止 400 孤立报错；超限自动摘要写入 `long_term_memory`；输入防越狱/防套底价 + 输出脱敏 | [guardrails.py](backend/app/agents/guardrails.py) |
 | **工业级混合 RAG 消融** | `Milvus v3.0.5`（1024 维 `bge-m3` + 中文 `BM25` + `RRFRanker`）→ `bge-reranker-v2-m3` 精排；独立工作台支持 4 模式并排消融与文档角色隔离 | [milvus_service.py](backend/app/rag/milvus_service.py)<br>[knowledge.py](backend/app/api/v1/knowledge.py) |
 | **LLMOps & Langfuse v4** | 自部署 `Langfuse v4 (4.92.0)` + `ClickHouse 26.3 LTS`；站内甘特瀑布流抽屉、故障演练、精确 Token（`Cache Hit/Miss`）与 DeepSeek 官方实时余额 | [langfuse_tracing.py](backend/app/core/langfuse_tracing.py)<br>[orchestrator.py](backend/app/api/v1/orchestrator.py)<br>[llm_gateway.py](backend/app/core/llm_gateway.py) |
@@ -124,6 +125,8 @@ sequenceDiagram
    广告联盟场景下 `0.5%` 分佣差或 `channel_floor_quote` 泄密都是真金白银亏损。Prompt 约束是概率性的，唯有把刊例红线查询放进 SQL 确定性 Tool、把高危输入放进前置确定性 Guardrail 并在出站做正则兜底脱敏，才能保证 100% 红线兜底。
 3. **为什么同时保留「站内甘特瀑布流」与「独立 Langfuse v4 控制台」，且不自行估算单次费用？**
    业务主管需要嵌入系统内的直观中文瀑布流与故障定位（直接点开参数与 Python Traceback），研发团队则需要原生的 Langfuse v4 + ClickHouse 长期留存、Score 趋势与多维筛选。针对 DeepSeek 存在峰谷时段与动态前缀缓存折扣，平台严格放弃本地猜价公式，改为 **100% 精确展示官方返回的 Token 拆解（未命中 / 缓存 / 输出 / 今日）与 `/user/balance` 实时账面余额**。
+4. **为什么将对话 SSE 推理从 HTTP 响应生命周期中解耦，改用 Redis Streams + `active_run` 互斥锁？**
+   如果在 FastAPI `StreamingResponse` 生成器内直接 `await graph.astream()`，一旦用户刷新页面、切走路由或网络闪断，连接取消会直接掐死后端协程，导致 PostgreSQL 留下“客户孤儿提问”，LangGraph Checkpoint 也可能残留半截未闭环的 `AIMessage(tool_calls)`。通过 [stream_manager.py](backend/app/agents/stream_manager.py) 将执行解耦为独立 `asyncio.Task` 并把每个阶段/Token 事件写入带 30 分钟 TTL 的 Redis Stream：被动断线后前端按 `after_id` 游标自动续连且多端共享 `active_run` 并发互斥锁（`409 Conflict`）；只有点击 **「停止生成」** 才显式取消任务、脱敏保存半截文本（`status="stopped"`）并用 `repair_dangling_tool_calls` 修复悬空工具调用，保证下一轮对话与 **「重新生成」** 绝不报错。
 
 ---
 
@@ -185,4 +188,4 @@ docker-compose up -d --build
 ```bash
 docker-compose exec -T backend uv run --no-sync pytest -v
 ```
-涵盖 PG18 RLS 隔离、LangGraph `interrupt()/Command(resume)` 恢复、Milvus BM25+Dense+Rerank 检索、异常监控流转 CRM、SSE 流式接口、RAG 角色权限隔离、Langfuse v4 Observations 落库、上下文边界裁剪与安全护栏、Golden Dataset 评测写分及 `/mcp` JSON-RPC 2.0 协议共 **12 项端到端集成测试**。
+涵盖 PG18 RLS 隔离、LangGraph `interrupt()/Command(resume)` 恢复、Milvus BM25+Dense+Rerank 检索、异常监控流转 CRM、SSE 流式接口、会话断线重连/Redis 续流与并发互斥/停止重生成、RAG 角色权限隔离、Langfuse v4 Observations 落库、上下文边界裁剪与安全护栏、Golden Dataset 评测写分及 `/mcp` JSON-RPC 2.0 协议共 **14 项端到端集成测试**。

@@ -101,6 +101,57 @@ def sanitize_output_guardrail(reply_text: str, floor_quotes: list[float] | None 
     return cleaned, redacted
 
 
+def repair_dangling_tool_calls(messages: list[BaseMessage]) -> list[BaseMessage]:
+    """
+    修复因中途取消或中断导致的悬空 tool_calls / 孤立 ToolMessage：
+    1. 丢弃前面没有对应 AIMessage(tool_calls) 的孤立 ToolMessage；
+    2. 对带有 tool_calls 但缺失对应 ToolMessage 的 AIMessage，自动补齐取消占位 ToolMessage，
+       防止下轮调用 DeepSeek/Qwen 等 OpenAI 兼容网关时触发 HTTP 400 错误。
+    """
+    if not messages:
+        return []
+
+    repaired: list[BaseMessage] = []
+    idx = 0
+    n = len(messages)
+    while idx < n:
+        msg = messages[idx]
+        if isinstance(msg, ToolMessage):
+            # 跳过未归属到紧邻 AIMessage(tool_calls) 的孤立 ToolMessage
+            idx += 1
+            continue
+
+        if isinstance(msg, AIMessage) and getattr(msg, "tool_calls", None):
+            repaired.append(msg)
+            tool_calls = list(getattr(msg, "tool_calls", None) or [])
+            idx += 1
+            matched_ids: set[str] = set()
+            valid_call_ids = {str(tc.get("id") or "") for tc in tool_calls if tc.get("id")}
+            while idx < n and isinstance(messages[idx], ToolMessage):
+                tm = messages[idx]
+                tc_id = str(getattr(tm, "tool_call_id", "") or "")
+                if tc_id in valid_call_ids:
+                    repaired.append(tm)
+                    matched_ids.add(tc_id)
+                idx += 1
+            for tc in tool_calls:
+                tc_id = str(tc.get("id") or "")
+                if tc_id and tc_id not in matched_ids:
+                    repaired.append(
+                        ToolMessage(
+                            content='{"status": "cancelled", "reason": "上一轮工具调用已被手动中止"}',
+                            tool_call_id=tc_id,
+                            name=str(tc.get("name") or "cancelled_tool"),
+                        )
+                    )
+            continue
+
+        repaired.append(msg)
+        idx += 1
+
+    return repaired
+
+
 def trim_and_summarize_messages(
     messages: list[BaseMessage],
     existing_memory: str = "",
@@ -111,6 +162,10 @@ def trim_and_summarize_messages(
     确保带有 tool_calls 的 AIMessage 始终与其紧邻的所有 ToolMessage 作为原子单元保留或移出，
     绝不产生导致模型 API 400 报错的孤立 ToolMessage。
     """
+    if not messages:
+        return [], existing_memory or "", False
+
+    messages = repair_dangling_tool_calls(messages)
     if not messages:
         return [], existing_memory or "", False
 

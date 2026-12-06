@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Bot,
@@ -9,9 +9,12 @@ import {
   Hand,
   Loader2,
   Plus,
+  RotateCcw,
   Send,
   ShieldAlert,
   Sparkles,
+  Square,
+  Wifi,
   Wrench,
   XCircle,
 } from 'lucide-react'
@@ -40,6 +43,13 @@ import { Textarea } from '@/components/ui/textarea'
 import { AdNexusHeader } from '@/components/layout/adnexus-header'
 import { Main } from '@/components/layout/main'
 
+interface ActiveRunInfo {
+  run_id: string
+  kind: 'customer_turn' | 'regenerate' | 'hitl_resume'
+  status: string
+  started_at: string
+}
+
 interface ChatSessionItem {
   id: string
   title: string
@@ -62,6 +72,8 @@ interface ChatSessionItem {
     product_category?: string
     billing_mode?: string
   } | null
+  has_active_run?: boolean
+  active_run?: ActiveRunInfo | null
   updated_at: string
 }
 
@@ -71,6 +83,7 @@ interface ChatMessageItem {
   sender_name: string
   content: string
   tool_calls?: { tool: string; latency_ms: number }[] | null
+  status?: 'completed' | 'stopped' | 'error'
   created_at: string
 }
 
@@ -81,16 +94,51 @@ interface StreamToolItem {
 }
 
 type SseEvent =
-  | { type: 'ack'; session_id: string }
-  | { type: 'stage'; stage: string; label: string }
-  | { type: 'tool_start'; tool: string; label: string }
-  | { type: 'tool_end'; tool: string; latency_ms: number }
-  | { type: 'token'; delta: string }
-  | { type: 'clear_draft_tokens' }
-  | { type: 'profile'; extracted_profile: Record<string, unknown>; intent_level: string }
-  | { type: 'citations'; citations: ChatSessionItem['rag_citations'] }
-  | { type: 'done'; mode: string; pending_interrupt: unknown; assistant_reply: string | null }
-  | { type: 'error'; message: string }
+  | { type: 'ack'; session_id: string; run_id?: string; stream_id?: string; kind?: string }
+  | { type: 'stage'; stage: string; label: string; run_id?: string; stream_id?: string }
+  | { type: 'tool_start'; tool: string; label: string; run_id?: string; stream_id?: string }
+  | { type: 'tool_end'; tool: string; latency_ms: number; run_id?: string; stream_id?: string }
+  | { type: 'token'; delta: string; run_id?: string; stream_id?: string }
+  | { type: 'clear_draft_tokens'; run_id?: string; stream_id?: string }
+  | {
+      type: 'profile'
+      extracted_profile: Record<string, unknown>
+      intent_level: string
+      run_id?: string
+      stream_id?: string
+    }
+  | {
+      type: 'citations'
+      citations: ChatSessionItem['rag_citations']
+      run_id?: string
+      stream_id?: string
+    }
+  | {
+      type: 'done'
+      mode: string
+      pending_interrupt: unknown
+      assistant_reply: string | null
+      run_id?: string
+      stream_id?: string
+    }
+  | {
+      type: 'stopped'
+      mode: string
+      partial_reply: string
+      run_id?: string
+      stream_id?: string
+    }
+  | { type: 'error'; message: string; run_id?: string; stream_id?: string }
+
+class SessionConflictError extends Error {
+  activeRunId: string
+
+  constructor(activeRunId: string, message = '当前会话正在生成回复中') {
+    super(message)
+    this.name = 'SessionConflictError'
+    this.activeRunId = activeRunId
+  }
+}
 
 const MODE_META: Record<string, { label: string; dot: string }> = {
   agent_auto: { label: 'AI 托管', dot: 'bg-[var(--brand-sage)]' },
@@ -297,22 +345,38 @@ function PriceGuardrailMeter({
   )
 }
 
-async function consumeSsePost(
-  url: string,
-  token: string,
-  body: Record<string, unknown>,
-  onEvent: (ev: SseEvent) => void
-): Promise<void> {
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    body: JSON.stringify(body),
+function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'))
+      return
+    }
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      window.clearTimeout(timer)
+      reject(new DOMException('Aborted', 'AbortError'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
   })
-  if (!res.ok || !res.body) {
-    throw new Error(`HTTP ${res.status}`)
+}
+
+async function consumeSseResponse(
+  res: Response,
+  signal: AbortSignal,
+  onEvent: (ev: SseEvent) => void,
+  state: { runId: string; lastStreamId: string; terminalReached: boolean },
+  onRunDetected?: (runId: string) => void
+): Promise<void> {
+  if (!res.body) {
+    throw new Error('Empty response body')
+  }
+  const headerRunId = res.headers.get('X-Stream-Run-Id')
+  if (headerRunId && !state.runId) {
+    state.runId = headerRunId
+    onRunDetected?.(headerRunId)
   }
 
   const reader = res.body.getReader()
@@ -320,6 +384,14 @@ async function consumeSsePost(
   let buffer = ''
 
   while (true) {
+    if (signal.aborted) {
+      try {
+        await reader.cancel()
+      } catch {
+        // ignore
+      }
+      return
+    }
     const { done, value } = await reader.read()
     if (done) break
     buffer += decoder.decode(value, { stream: true })
@@ -328,18 +400,149 @@ async function consumeSsePost(
 
     for (const block of blocks) {
       const lines = block.split('\n')
+      let blockId = ''
       for (const line of lines) {
-        if (!line.startsWith('data:')) continue
-        const raw = line.slice(5).trim()
-        if (!raw) continue
-        try {
-          onEvent(JSON.parse(raw) as SseEvent)
-        } catch {
-          // 忽略非 JSON 心跳行
+        if (line.startsWith('id:')) {
+          blockId = line.slice(3).trim()
+        } else if (line.startsWith('data:')) {
+          const raw = line.slice(5).trim()
+          if (!raw) continue
+          try {
+            const ev = JSON.parse(raw) as SseEvent
+            const evStreamId = ev.stream_id || blockId
+            if (evStreamId) {
+              state.lastStreamId = evStreamId
+            }
+            if (ev.run_id && !state.runId) {
+              state.runId = ev.run_id
+              onRunDetected?.(ev.run_id)
+            }
+            onEvent(ev)
+            if (ev.type === 'done' || ev.type === 'stopped' || ev.type === 'error') {
+              state.terminalReached = true
+            }
+          } catch {
+            // 忽略非 JSON 心跳行
+          }
         }
       }
     }
   }
+}
+
+interface StreamConnectOptions {
+  sessionId: string
+  token: string
+  signal: AbortSignal
+  onEvent: (ev: SseEvent) => void
+  onRunDetected?: (runId: string) => void
+  onReconnecting?: (attempt: number) => void
+  initialUrl?: string
+  initialBody?: Record<string, unknown>
+  existingRunId?: string
+  afterId?: string
+}
+
+async function streamWithAutoReconnect({
+  sessionId,
+  token,
+  signal,
+  onEvent,
+  onRunDetected,
+  onReconnecting,
+  initialUrl,
+  initialBody,
+  existingRunId,
+  afterId = '0-0',
+}: StreamConnectOptions): Promise<{ aborted: boolean }> {
+  const state = {
+    runId: existingRunId ?? '',
+    lastStreamId: afterId,
+    terminalReached: false,
+  }
+  const authHeaders: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {}
+
+  const openAndConsume = async (url: string, init: RequestInit) => {
+    const res = await fetch(url, init)
+    if (res.status === 409) {
+      let conflictRunId = ''
+      let conflictMsg = '当前会话正在生成回复中'
+      try {
+        const body = (await res.json()) as {
+          detail?: { active_run_id?: string; message?: string } | string
+        }
+        if (typeof body.detail === 'object' && body.detail) {
+          conflictRunId = body.detail.active_run_id ?? ''
+          conflictMsg = body.detail.message ?? conflictMsg
+        }
+      } catch {
+        // ignore JSON parse error
+      }
+      throw new SessionConflictError(conflictRunId, conflictMsg)
+    }
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`)
+    }
+    await consumeSseResponse(res, signal, onEvent, state, onRunDetected)
+  }
+
+  try {
+    if (existingRunId) {
+      onRunDetected?.(existingRunId)
+      const resumeUrl = `/api/v1/chat/sessions/${sessionId}/runs/${existingRunId}/stream?after_id=${encodeURIComponent(state.lastStreamId)}`
+      await openAndConsume(resumeUrl, { method: 'GET', headers: authHeaders, signal })
+    } else if (initialUrl) {
+      await openAndConsume(initialUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders,
+        },
+        body: initialBody ? JSON.stringify(initialBody) : undefined,
+        signal,
+      })
+    }
+  } catch (firstErr) {
+    if (signal.aborted) return { aborted: true }
+    if (firstErr instanceof SessionConflictError) throw firstErr
+    if (!state.runId) throw firstErr
+
+    const retryDelays = [600, 1200, 2400]
+    let lastErr: unknown = firstErr
+    for (let i = 0; i < retryDelays.length; i++) {
+      if (signal.aborted) return { aborted: true }
+      onReconnecting?.(i + 1)
+      try {
+        await sleepWithAbort(retryDelays[i], signal)
+        const resumeUrl = `/api/v1/chat/sessions/${sessionId}/runs/${state.runId}/stream?after_id=${encodeURIComponent(state.lastStreamId)}`
+        await openAndConsume(resumeUrl, { method: 'GET', headers: authHeaders, signal })
+        lastErr = null
+        break
+      } catch (retryErr) {
+        if (signal.aborted) return { aborted: true }
+        lastErr = retryErr
+      }
+    }
+    if (lastErr) throw lastErr
+  }
+
+  if (signal.aborted) return { aborted: true }
+
+  // 若第一次连接（或恢复流）意外提前 EOF 但尚未收到终态事件，则尝试按游标断点续连
+  const eofDelays = [400, 900, 1800]
+  for (let i = 0; i < eofDelays.length && state.runId && !state.terminalReached; i++) {
+    if (signal.aborted) return { aborted: true }
+    onReconnecting?.(i + 1)
+    try {
+      await sleepWithAbort(eofDelays[i], signal)
+      const resumeUrl = `/api/v1/chat/sessions/${sessionId}/runs/${state.runId}/stream?after_id=${encodeURIComponent(state.lastStreamId)}`
+      await openAndConsume(resumeUrl, { method: 'GET', headers: authHeaders, signal })
+    } catch {
+      if (signal.aborted) return { aborted: true }
+    }
+  }
+
+  return { aborted: signal.aborted }
 }
 
 export function ChatDesk() {
@@ -360,9 +563,14 @@ export function ChatDesk() {
   const [dialogOpen, setDialogOpen] = useState(false)
   const [showRawJson, setShowRawJson] = useState(false)
 
-  // 流式对话与乐观更新状态
+  // 流式对话与断线重连状态
   const [isStreaming, setIsStreaming] = useState(false)
   const [streamingSessionId, setStreamingSessionId] = useState<string>('')
+  const [streamKind, setStreamKind] = useState<
+    'customer_turn' | 'regenerate' | 'hitl_resume' | 'human_bd' | null
+  >(null)
+  const [isReattachedStream, setIsReattachedStream] = useState(false)
+  const [isStopping, setIsStopping] = useState(false)
   const [optimisticCustomerMsg, setOptimisticCustomerMsg] = useState<ChatMessageItem | null>(null)
   const [streamStageLabel, setStreamStageLabel] = useState('')
   const [streamDraftText, setStreamDraftText] = useState('')
@@ -372,10 +580,14 @@ export function ChatDesk() {
   const [liveCitations, setLiveCitations] = useState<ChatSessionItem['rag_citations'] | null>(null)
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null)
+  const streamAbortRef = useRef<AbortController | null>(null)
+  const attachedRunIdRef = useRef<string>('')
+  const prevSessionIdRef = useRef<string>('')
 
   const { data: sessions = [] } = useQuery({
     queryKey: ['chat-sessions'],
     queryFn: async () => (await api.get<ChatSessionItem[]>('/chat/sessions')).data,
+    refetchInterval: (query) => (query.state.data?.some((s) => s.has_active_run) ? 2000 : false),
   })
 
   const activeSessionId = selectedId || sessions[0]?.id || ''
@@ -398,9 +610,12 @@ export function ChatDesk() {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [detail?.messages.length, optimisticCustomerMsg?.id, streamDraftText, streamStageLabel])
 
-  const resetStreamOverlay = () => {
+  const resetStreamOverlay = useCallback(() => {
     setIsStreaming(false)
     setStreamingSessionId('')
+    setStreamKind(null)
+    setIsReattachedStream(false)
+    setIsStopping(false)
     setOptimisticCustomerMsg(null)
     setStreamStageLabel('')
     setStreamDraftText('')
@@ -408,9 +623,39 @@ export function ChatDesk() {
     setLiveProfile(null)
     setLiveIntent(null)
     setLiveCitations(null)
-  }
+    attachedRunIdRef.current = ''
+  }, [])
 
-  const handleStreamEvent = (ev: SseEvent) => {
+  // 组件卸载时仅中断本地 fetch 读取，后台 Agent 任务在 Redis/AsyncIO 中继续执行
+  useEffect(() => {
+    return () => {
+      streamAbortRef.current?.abort()
+    }
+  }, [])
+
+  // 切换会话时取消上一个会话的本地读取并清理临时浮层，等待目标会话自动挂载
+  useEffect(() => {
+    if (prevSessionIdRef.current && prevSessionIdRef.current !== activeSessionId) {
+      streamAbortRef.current?.abort()
+      streamAbortRef.current = null
+      resetStreamOverlay()
+    }
+    prevSessionIdRef.current = activeSessionId
+  }, [activeSessionId, resetStreamOverlay])
+
+  const invalidateAfterStream = useCallback(
+    async (targetSessionId: string) => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['chat-messages', targetSessionId] }),
+        queryClient.invalidateQueries({ queryKey: ['chat-sessions'] }),
+        queryClient.invalidateQueries({ queryKey: ['orchestrator-logs'] }),
+        queryClient.invalidateQueries({ queryKey: ['notifications'] }),
+      ])
+    },
+    [queryClient]
+  )
+
+  const handleStreamEvent = useCallback((ev: SseEvent) => {
     switch (ev.type) {
       case 'stage':
         setStreamStageLabel(ev.label)
@@ -452,11 +697,96 @@ export function ChatDesk() {
           toast.warning('触发合规底线拦截！LangGraph 状态机已挂起等待主管特批。')
         }
         break
+      case 'stopped':
+        toast.info('已停止生成，保留当前已输出内容')
+        break
       case 'error':
         toast.error(`流式响应异常：${ev.message}`)
         break
     }
-  }
+  }, [])
+
+  const attachToExistingRun = useCallback(
+    async (targetSessionId: string, run: ActiveRunInfo) => {
+      if (!targetSessionId || !run.run_id || attachedRunIdRef.current === run.run_id) return
+      streamAbortRef.current?.abort()
+      const controller = new AbortController()
+      streamAbortRef.current = controller
+      attachedRunIdRef.current = run.run_id
+
+      setOptimisticCustomerMsg(null)
+      setStreamingSessionId(targetSessionId)
+      setStreamKind(run.kind)
+      setIsReattachedStream(true)
+      setIsStopping(false)
+      setIsStreaming(true)
+      setStreamStageLabel('已自动恢复后台实时生成流，正在同步进度...')
+      setStreamDraftText('')
+      setStreamTools([])
+      setLiveProfile(null)
+      setLiveIntent(null)
+      setLiveCitations(null)
+
+      try {
+        const res = await streamWithAutoReconnect({
+          sessionId: targetSessionId,
+          existingRunId: run.run_id,
+          afterId: '0-0',
+          token,
+          signal: controller.signal,
+          onEvent: handleStreamEvent,
+          onReconnecting: (attempt) =>
+            setStreamStageLabel(`网络波动，正在自动断点续连（第 ${attempt} 次）...`),
+        })
+        if (!res.aborted) {
+          await invalidateAfterStream(targetSessionId)
+        }
+      } catch {
+        if (!controller.signal.aborted) {
+          toast.error('恢复流式连接失败，已为您刷新会话最新状态')
+          await invalidateAfterStream(targetSessionId)
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          resetStreamOverlay()
+        }
+      }
+    },
+    [handleStreamEvent, invalidateAfterStream, resetStreamOverlay, token]
+  )
+
+  // 页面刷新 / 路由切回 / 多标签页检测到 active_run 时自动续接 Redis Stream
+  const activeRunId = activeSession?.active_run?.run_id
+  const activeRunKind = activeSession?.active_run?.kind
+  const activeRunStatus = activeSession?.active_run?.status
+  const activeRunStartedAt = activeSession?.active_run?.started_at
+
+  useEffect(() => {
+    if (
+      activeSessionId &&
+      activeRunId &&
+      activeRunKind &&
+      activeRunStatus &&
+      activeRunStartedAt &&
+      !isStreaming &&
+      attachedRunIdRef.current !== activeRunId
+    ) {
+      void attachToExistingRun(activeSessionId, {
+        run_id: activeRunId,
+        kind: activeRunKind,
+        status: activeRunStatus,
+        started_at: activeRunStartedAt,
+      })
+    }
+  }, [
+    activeRunId,
+    activeRunKind,
+    activeRunStartedAt,
+    activeRunStatus,
+    activeSessionId,
+    attachToExistingRun,
+    isStreaming,
+  ])
 
   const runStreamTurn = async (
     targetSessionId: string,
@@ -464,6 +794,10 @@ export function ChatDesk() {
     role: 'customer' | 'human_bd'
   ) => {
     if (!targetSessionId || !content.trim() || isStreaming) return
+
+    streamAbortRef.current?.abort()
+    const controller = new AbortController()
+    streamAbortRef.current = controller
 
     setOptimisticCustomerMsg({
       id: `opt_${Date.now()}`,
@@ -473,6 +807,9 @@ export function ChatDesk() {
       created_at: new Date().toISOString(),
     })
     setStreamingSessionId(targetSessionId)
+    setStreamKind(role === 'human_bd' ? 'human_bd' : 'customer_turn')
+    setIsReattachedStream(false)
+    setIsStopping(false)
     setIsStreaming(true)
     setStreamStageLabel(
       role === 'human_bd' ? '正在发送真人商务回复...' : '调度中枢正在接收消息并规划...'
@@ -480,23 +817,45 @@ export function ChatDesk() {
     setStreamDraftText('')
     setStreamTools([])
 
+    let handedOffToAttach = false
     try {
-      await consumeSsePost(
-        `/api/v1/chat/sessions/${targetSessionId}/messages/stream`,
+      const res = await streamWithAutoReconnect({
+        sessionId: targetSessionId,
+        initialUrl: `/api/v1/chat/sessions/${targetSessionId}/messages/stream`,
+        initialBody: { content, as_role: role },
         token,
-        { content, as_role: role },
-        handleStreamEvent
-      )
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['chat-messages', targetSessionId] }),
-        queryClient.invalidateQueries({ queryKey: ['chat-sessions'] }),
-        queryClient.invalidateQueries({ queryKey: ['orchestrator-logs'] }),
-        queryClient.invalidateQueries({ queryKey: ['notifications'] }),
-      ])
-    } catch {
-      toast.error('流式对话连接中断，请检查网络或后端状态')
+        signal: controller.signal,
+        onEvent: handleStreamEvent,
+        onRunDetected: (runId) => {
+          attachedRunIdRef.current = runId
+        },
+        onReconnecting: (attempt) =>
+          setStreamStageLabel(`网络波动，正在自动断点续连（第 ${attempt} 次）...`),
+      })
+      if (!res.aborted) {
+        await invalidateAfterStream(targetSessionId)
+      }
+    } catch (err) {
+      if (err instanceof SessionConflictError && err.activeRunId) {
+        handedOffToAttach = true
+        toast.info('当前会话已有进行中的回复，正在自动同步实时流...')
+        attachedRunIdRef.current = ''
+        await attachToExistingRun(targetSessionId, {
+          run_id: err.activeRunId,
+          kind: 'customer_turn',
+          status: 'running',
+          started_at: new Date().toISOString(),
+        })
+        return
+      }
+      if (!controller.signal.aborted) {
+        toast.error('流式对话连接中断，已保留后台任务并同步会话状态')
+        await invalidateAfterStream(targetSessionId)
+      }
     } finally {
-      resetStreamOverlay()
+      if (!handedOffToAttach && !controller.signal.aborted) {
+        resetStreamOverlay()
+      }
     }
   }
 
@@ -505,6 +864,79 @@ export function ChatDesk() {
     if (!text || !activeSessionId || isStreaming) return
     setInputText('')
     void runStreamTurn(activeSessionId, text, sendAs)
+  }
+
+  const handleStopClick = async () => {
+    if (!activeSessionId || !isCurrentSessionStreaming || isStopping) return
+    setIsStopping(true)
+    setStreamStageLabel('正在请求安全中止生成并保护状态机...')
+    try {
+      await api.post(`/chat/sessions/${activeSessionId}/stop`)
+    } catch {
+      toast.error('停止请求发送失败，请稍后重试')
+      setIsStopping(false)
+    }
+  }
+
+  const handleRegenerateClick = async () => {
+    if (!activeSessionId || isStreaming) return
+    streamAbortRef.current?.abort()
+    const controller = new AbortController()
+    streamAbortRef.current = controller
+
+    setOptimisticCustomerMsg(null)
+    setStreamingSessionId(activeSessionId)
+    setStreamKind('regenerate')
+    setIsReattachedStream(false)
+    setIsStopping(false)
+    setIsStreaming(true)
+    setStreamStageLabel('正在重新规划并生成商务回复...')
+    setStreamDraftText('')
+    setStreamTools([])
+    setLiveProfile(null)
+    setLiveIntent(null)
+    setLiveCitations(null)
+
+    let handedOffToAttach = false
+    try {
+      const res = await streamWithAutoReconnect({
+        sessionId: activeSessionId,
+        initialUrl: `/api/v1/chat/sessions/${activeSessionId}/regenerate/stream`,
+        initialBody: {},
+        token,
+        signal: controller.signal,
+        onEvent: handleStreamEvent,
+        onRunDetected: (runId) => {
+          attachedRunIdRef.current = runId
+        },
+        onReconnecting: (attempt) =>
+          setStreamStageLabel(`网络波动，正在自动断点续连（第 ${attempt} 次）...`),
+      })
+      if (!res.aborted) {
+        await invalidateAfterStream(activeSessionId)
+      }
+    } catch (err) {
+      if (err instanceof SessionConflictError && err.activeRunId) {
+        handedOffToAttach = true
+        toast.info('当前会话已有进行中的回复，正在自动同步实时流...')
+        attachedRunIdRef.current = ''
+        await attachToExistingRun(activeSessionId, {
+          run_id: err.activeRunId,
+          kind: 'regenerate',
+          status: 'running',
+          started_at: new Date().toISOString(),
+        })
+        return
+      }
+      if (!controller.signal.aborted) {
+        toast.error('重新生成连接中断，正在同步会话状态')
+        await invalidateAfterStream(activeSessionId)
+      }
+    } finally {
+      if (!handedOffToAttach && !controller.signal.aborted) {
+        resetStreamOverlay()
+      }
+    }
   }
 
   const createMutation = useMutation({
@@ -525,38 +957,67 @@ export function ChatDesk() {
   const handleStreamApproval = async (approved: boolean) => {
     if (!activeSessionId || isStreaming) return
     const rateNum = approvedRateInput ? Number(approvedRateInput) : undefined
+    streamAbortRef.current?.abort()
+    const controller = new AbortController()
+    streamAbortRef.current = controller
+
     setStreamingSessionId(activeSessionId)
+    setStreamKind('hitl_resume')
+    setIsReattachedStream(false)
+    setIsStopping(false)
     setIsStreaming(true)
     setStreamStageLabel('正在提交主管审批并唤醒 LangGraph 状态机...')
     setStreamDraftText('')
     setStreamTools([])
 
+    let handedOffToAttach = false
     try {
-      await consumeSsePost(
-        `/api/v1/chat/sessions/${activeSessionId}/approve/stream`,
-        token,
-        {
+      const res = await streamWithAutoReconnect({
+        sessionId: activeSessionId,
+        initialUrl: `/api/v1/chat/sessions/${activeSessionId}/approve/stream`,
+        initialBody: {
           approved,
           approved_rate: rateNum,
           supervisor_note: supervisorNote,
         },
-        handleStreamEvent
-      )
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['chat-messages', activeSessionId] }),
-        queryClient.invalidateQueries({ queryKey: ['chat-sessions'] }),
-        queryClient.invalidateQueries({ queryKey: ['orchestrator-logs'] }),
-        queryClient.invalidateQueries({ queryKey: ['notifications'] }),
-      ])
-      toast.success(
-        approved
-          ? '已通过主管特批，LangGraph Command(resume) 已恢复 Agent 流式回复！'
-          : '已驳回超限请求，Agent 已按底线话术还价。'
-      )
-    } catch {
-      toast.error('审批恢复流失败，请重试')
+        token,
+        signal: controller.signal,
+        onEvent: handleStreamEvent,
+        onRunDetected: (runId) => {
+          attachedRunIdRef.current = runId
+        },
+        onReconnecting: (attempt) =>
+          setStreamStageLabel(`网络波动，正在自动断点续连（第 ${attempt} 次）...`),
+      })
+      if (!res.aborted) {
+        await invalidateAfterStream(activeSessionId)
+        toast.success(
+          approved
+            ? '已通过主管特批，LangGraph Command(resume) 已恢复 Agent 流式回复！'
+            : '已驳回超限请求，Agent 已按底线话术还价。'
+        )
+      }
+    } catch (err) {
+      if (err instanceof SessionConflictError && err.activeRunId) {
+        handedOffToAttach = true
+        toast.info('当前会话已有进行中的审批恢复，正在自动同步实时流...')
+        attachedRunIdRef.current = ''
+        await attachToExistingRun(activeSessionId, {
+          run_id: err.activeRunId,
+          kind: 'hitl_resume',
+          status: 'running',
+          started_at: new Date().toISOString(),
+        })
+        return
+      }
+      if (!controller.signal.aborted) {
+        toast.error('审批恢复流失败，请重试')
+        await invalidateAfterStream(activeSessionId)
+      }
     } finally {
-      resetStreamOverlay()
+      if (!handedOffToAttach && !controller.signal.aborted) {
+        resetStreamOverlay()
+      }
     }
   }
 
@@ -584,6 +1045,16 @@ export function ChatDesk() {
   ) {
     displayedMessages.push(optimisticCustomerMsg)
   }
+
+  const lastDisplayedMsg = displayedMessages[displayedMessages.length - 1]
+  const canRegenerate =
+    !isCurrentSessionStreaming &&
+    !activeSession?.active_run &&
+    activeSession?.mode === 'agent_auto' &&
+    Boolean(lastDisplayedMsg) &&
+    ((lastDisplayedMsg.sender_type === 'agent' &&
+      (lastDisplayedMsg.status === 'stopped' || lastDisplayedMsg.status === 'error')) ||
+      lastDisplayedMsg.sender_type === 'customer')
 
   const effectiveProfile =
     (isCurrentSessionStreaming && liveProfile) || activeSession?.extracted_profile || {}
@@ -690,10 +1161,17 @@ export function ChatDesk() {
                         </span>
                       </div>
                       <div className='flex items-center justify-between text-[11px] text-muted-foreground'>
-                        <span className='inline-flex items-center gap-1.5'>
-                          <span className={`h-1.5 w-1.5 rounded-full ${meta.dot}`} />
-                          {meta.label}
-                        </span>
+                        {s.has_active_run || (isStreaming && streamingSessionId === s.id) ? (
+                          <span className='inline-flex items-center gap-1.5 font-medium text-[var(--brand-clay)]'>
+                            <span className='h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--brand-clay)]' />
+                            生成中...
+                          </span>
+                        ) : (
+                          <span className='inline-flex items-center gap-1.5'>
+                            <span className={`h-1.5 w-1.5 rounded-full ${meta.dot}`} />
+                            {meta.label}
+                          </span>
+                        )}
                         {budget != null && (
                           <span className='font-num'>¥{Number(budget).toLocaleString()}/日</span>
                         )}
@@ -764,6 +1242,22 @@ export function ChatDesk() {
                       <div className='min-w-0 flex-1 space-y-2'>
                         <div className='flex items-center gap-2 text-[11px] font-medium text-muted-foreground'>
                           <span>{m.sender_name}</span>
+                          {m.status === 'stopped' && (
+                            <Badge
+                              variant='outline'
+                              className='border-amber-500/40 bg-amber-500/10 px-1.5 py-0 text-[10px] text-amber-700 dark:text-amber-300'
+                            >
+                              已手动中止
+                            </Badge>
+                          )}
+                          {m.status === 'error' && (
+                            <Badge
+                              variant='outline'
+                              className='border-destructive/40 bg-destructive/10 px-1.5 py-0 text-[10px] text-destructive'
+                            >
+                              生成异常中断
+                            </Badge>
+                          )}
                         </div>
                         {m.tool_calls && m.tool_calls.length > 0 && (
                           <CollapsibleToolStepper tools={m.tool_calls} />
@@ -777,15 +1271,26 @@ export function ChatDesk() {
                 })}
 
                 {/* 流式思考与逐字生成气泡 */}
-                {isCurrentSessionStreaming && sendAs === 'customer' && (
+                {isCurrentSessionStreaming && streamKind !== 'human_bd' && (
                   <div className='flex items-start gap-2.5'>
                     <div className='mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-[var(--brand-clay)]/40 bg-[var(--brand-clay-soft)] text-[var(--brand-clay)]'>
                       <Bot className='h-3.5 w-3.5 animate-pulse' />
                     </div>
                     <div className='min-w-0 flex-1 space-y-2 rounded-2xl border border-[var(--brand-clay)]/35 bg-background p-3.5 shadow-xs'>
-                      <div className='flex items-center gap-1.5 text-xs font-medium text-[var(--brand-clay)]'>
-                        <Loader2 className='h-3.5 w-3.5 animate-spin' />
-                        <span>{streamStageLabel || '商务对话 Agent 正在处理...'}</span>
+                      <div className='flex flex-wrap items-center justify-between gap-2'>
+                        <div className='flex items-center gap-1.5 text-xs font-medium text-[var(--brand-clay)]'>
+                          <Loader2 className='h-3.5 w-3.5 animate-spin' />
+                          <span>{streamStageLabel || '商务对话 Agent 正在处理...'}</span>
+                        </div>
+                        {isReattachedStream && (
+                          <Badge
+                            variant='outline'
+                            className='gap-1 border-[var(--brand-sage)]/40 bg-[var(--brand-sage-soft)] px-1.5 py-0 text-[10px] text-[var(--brand-sage)]'
+                          >
+                            <Wifi className='h-2.5 w-2.5' />
+                            断线已续连
+                          </Badge>
+                        )}
                       </div>
 
                       {streamTools.length > 0 && (
@@ -876,6 +1381,21 @@ export function ChatDesk() {
                     </div>
                   )}
 
+                {/* 中止/异常/孤立轮次的一键重新生成 */}
+                {canRegenerate && (
+                  <div className='flex items-center justify-start ps-9'>
+                    <Button
+                      size='sm'
+                      variant='outline'
+                      className='h-7 gap-1.5 rounded-lg text-xs text-muted-foreground hover:text-foreground'
+                      onClick={() => void handleRegenerateClick()}
+                    >
+                      <RotateCcw className='h-3 w-3' />
+                      重新生成
+                    </Button>
+                  </div>
+                )}
+
                 <div ref={messagesEndRef} />
               </div>
             </div>
@@ -931,18 +1451,36 @@ export function ChatDesk() {
                     <span className='text-[11px] text-muted-foreground'>回车立即发送</span>
                   )}
 
-                  <Button
-                    size='icon'
-                    className='h-8 w-8 rounded-xl bg-[var(--brand-clay)] text-white hover:bg-[var(--brand-clay)]/90'
-                    onClick={handleSendClick}
-                    disabled={!inputText.trim() || isStreaming || !activeSessionId}
-                  >
-                    {isStreaming ? (
-                      <Loader2 className='h-4 w-4 animate-spin' />
-                    ) : (
-                      <Send className='h-3.5 w-3.5' />
-                    )}
-                  </Button>
+                  {isCurrentSessionStreaming && streamKind !== 'human_bd' ? (
+                    <Button
+                      size='sm'
+                      variant='destructive'
+                      className='h-8 gap-1 rounded-xl px-2.5 text-xs'
+                      onClick={() => void handleStopClick()}
+                      disabled={isStopping}
+                      title='停止生成'
+                    >
+                      {isStopping ? (
+                        <Loader2 className='h-3.5 w-3.5 animate-spin' />
+                      ) : (
+                        <Square className='h-3 w-3 fill-current' />
+                      )}
+                      停止生成
+                    </Button>
+                  ) : (
+                    <Button
+                      size='icon'
+                      className='h-8 w-8 rounded-xl bg-[var(--brand-clay)] text-white hover:bg-[var(--brand-clay)]/90'
+                      onClick={handleSendClick}
+                      disabled={!inputText.trim() || isStreaming || !activeSessionId}
+                    >
+                      {isStreaming ? (
+                        <Loader2 className='h-4 w-4 animate-spin' />
+                      ) : (
+                        <Send className='h-3.5 w-3.5' />
+                      )}
+                    </Button>
+                  )}
                 </div>
               </div>
             </div>

@@ -21,7 +21,7 @@ from app.api.v1 import (
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal, init_db_and_rls
 from app.core.langfuse_tracing import shutdown_langfuse
-from app.core.redis_client import async_redis_client
+from app.core.redis_client import get_async_redis
 from app.mcp.server import mcp_api_router, mcp_router
 from app.seed.init_seed import seed_all_if_empty
 
@@ -68,7 +68,7 @@ async def health_check():
     except Exception:
         pass
     try:
-        redis_ok = bool(await async_redis_client.ping())
+        redis_ok = bool(await get_async_redis().ping())
     except Exception:
         pass
     return {

@@ -553,5 +553,236 @@ async def test_mcp_streamable_http_jsonrpc_protocol():
         assert len(info_res.json()["tools"]) == 3
 
 
+@pytest.mark.asyncio
+async def test_chat_stream_disconnect_persistence_and_redis_replay():
+    """验证流式对话中途 HTTP 断线不影响后台推理落库，且支持按 after_id 游标断点续连回放."""
+    import asyncio
+    import json
+    import httpx
+    from sqlalchemy import delete
+    from app.main import app
+    from app.models.agent import ChatMessage
+
+    await init_db_and_rls()
+    await seed_all_if_empty()
+
+    async with AsyncSessionLocal() as db:
+        t_star = (await db.execute(select(Tenant).where(Tenant.code == "xingchen_drama"))).scalar_one()
+        sess = ChatSession(
+            tenant_id=t_star.id,
+            thread_id=f"test_reconnect_{uuid.uuid4().hex[:10]}",
+            title="自动化测试-流式断线重连与Redis续流",
+            mode="agent_auto",
+            intent_level="B",
+        )
+        db.add(sess)
+        await db.commit()
+        await db.refresh(sess)
+        sess_id = sess.id
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver", timeout=45.0
+        ) as client:
+            login_res = await client.post("/api/v1/auth/switch-persona", json={"email": "director@adnexus.cn"})
+            headers = {"Authorization": f"Bearer {login_res.json()['access_token']}"}
+
+            # 1. 打开流式对话并在收到前 2 个事件后主动断开 HTTP 连接，模拟页面刷新/网络闪断
+            early_events: list[dict] = []
+            run_id = ""
+            second_stream_id = ""
+            async with client.stream(
+                "POST",
+                f"/api/v1/chat/sessions/{sess_id}/messages/stream",
+                headers=headers,
+                json={"content": "你好，我们做短剧，日预算1万元，想了解标准CPS分成是多少？", "as_role": "customer"},
+            ) as resp:
+                assert resp.status_code == 200
+                run_id = resp.headers.get("X-Stream-Run-Id", "")
+                async for line in resp.aiter_lines():
+                    if line.startswith("data:"):
+                        ev = json.loads(line[5:].strip())
+                        early_events.append(ev)
+                        if len(early_events) >= 2:
+                            second_stream_id = str(ev.get("stream_id") or "")
+                            break
+
+            assert run_id.startswith("run_")
+            assert len(early_events) == 2
+            assert early_events[0]["type"] == "ack"
+            assert second_stream_id
+
+            # 2. 按 second_stream_id 游标重连，确认不重复收到 ack，并能完整收到 done
+            await asyncio.sleep(0.1)
+            replayed_events: list[dict] = []
+            async with client.stream(
+                "GET",
+                f"/api/v1/chat/sessions/{sess_id}/runs/{run_id}/stream",
+                headers=headers,
+                params={"after_id": second_stream_id},
+            ) as rec_resp:
+                assert rec_resp.status_code == 200
+                async for line in rec_resp.aiter_lines():
+                    if line.startswith("data:"):
+                        replayed_events.append(json.loads(line[5:].strip()))
+
+            replayed_types = [e.get("type") for e in replayed_events]
+            assert "ack" not in replayed_types
+            assert "done" in replayed_types
+            done_ev = next(e for e in replayed_events if e.get("type") == "done")
+            assert done_ev["assistant_reply"]
+
+            # 3. 验证消息完整持久化到 PostgreSQL，且 active_run 已清空
+            detail_res = await client.get(f"/api/v1/chat/sessions/{sess_id}/messages", headers=headers)
+            assert detail_res.status_code == 200
+            detail_body = detail_res.json()
+            assert detail_body["session"]["active_run"] is None
+            msgs = detail_body["messages"]
+            assert any(m["sender_type"] == "customer" for m in msgs)
+            agent_msgs = [m for m in msgs if m["sender_type"] == "agent"]
+            assert len(agent_msgs) >= 1
+            assert agent_msgs[-1]["status"] == "completed"
+    finally:
+        async with AsyncSessionLocal() as db:
+            sess_row = (await db.execute(select(ChatSession).where(ChatSession.id == sess_id))).scalar_one_or_none()
+            lead_id = sess_row.lead_id if sess_row else None
+            await db.execute(delete(ChatMessage).where(ChatMessage.session_id == sess_id))
+            await db.execute(delete(ChatSession).where(ChatSession.id == sess_id))
+            if lead_id:
+                from app.models.crm import LeadCustomer
+
+                await db.execute(delete(FollowUpSOP).where(FollowUpSOP.lead_id == lead_id))
+                await db.execute(delete(LeadCustomer).where(LeadCustomer.id == lead_id))
+            await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_chat_session_mutex_stop_and_regenerate(monkeypatch):
+    """验证同会话 409 并发互斥锁、显式 /stop 保存中止态、以及 /regenerate/stream 原地重新生成."""
+    import asyncio
+    import json
+    import httpx
+    from sqlalchemy import delete
+    from app.agents import sales_graph
+    from app.agents.guardrails import repair_dangling_tool_calls
+    from app.main import app
+    from app.models.agent import ChatMessage
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    await init_db_and_rls()
+    await seed_all_if_empty()
+
+    # 校验悬空 tool_calls 自动修复逻辑
+    dangling = [
+        HumanMessage(content="查报价"),
+        AIMessage(content="", tool_calls=[{"id": "call_dangling_1", "name": "calculate_campaign_quote", "args": {}}]),
+    ]
+    repaired = repair_dangling_tool_calls(dangling)
+    assert len(repaired) == 3
+    assert repaired[2].tool_call_id == "call_dangling_1"
+
+    async with AsyncSessionLocal() as db:
+        t_star = (await db.execute(select(Tenant).where(Tenant.code == "xingchen_drama"))).scalar_one()
+        sess = ChatSession(
+            tenant_id=t_star.id,
+            thread_id=f"test_stop_regen_{uuid.uuid4().hex[:10]}",
+            title="自动化测试-互斥锁停止与重新生成",
+            mode="agent_auto",
+            intent_level="B",
+        )
+        db.add(sess)
+        await db.commit()
+        await db.refresh(sess)
+        sess_id = sess.id
+
+    orig_dispatcher = sales_graph.dispatcher_node
+
+    async def slowed_dispatcher(state):
+        await asyncio.sleep(1.5)
+        return await orig_dispatcher(state)
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver", timeout=45.0
+        ) as client:
+            login_res = await client.post("/api/v1/auth/switch-persona", json={"email": "director@adnexus.cn"})
+            headers = {"Authorization": f"Bearer {login_res.json()['access_token']}"}
+
+            # 注入短暂延时，确保在发第二条并发请求与调用 /stop 时任务稳定处于 running 状态
+            monkeypatch.setattr(sales_graph, "dispatcher_node", slowed_dispatcher)
+
+            from app.agents.stream_manager import start_customer_turn_run
+
+            meta = await start_customer_turn_run(sess_id, "你好，我们做短剧推广，日预算1.5万元，标准CPS怎么合作？")
+            run_id = meta["run_id"]
+
+            # 1. 查询消息接口应返回 active_run
+            detail_running = await client.get(f"/api/v1/chat/sessions/{sess_id}/messages", headers=headers)
+            assert detail_running.status_code == 200
+            assert detail_running.json()["session"]["active_run"]["run_id"] == run_id
+
+            # 2. 同会话并发发送请求应命中 409 Conflict
+            conflict_res = await client.post(
+                f"/api/v1/chat/sessions/{sess_id}/messages/stream",
+                headers=headers,
+                json={"content": "催一下回复", "as_role": "customer"},
+            )
+            assert conflict_res.status_code == 409
+            assert conflict_res.json()["detail"]["active_run_id"] == run_id
+
+            # 3. 显式调用 /stop 中止任务
+            stop_res = await client.post(f"/api/v1/chat/sessions/{sess_id}/stop", headers=headers)
+            assert stop_res.status_code == 200
+            assert stop_res.json()["stopped"] is True
+
+            # 验证数据库留存 status == "stopped" 的 Agent 占位回复且无 active_run
+            detail_stopped = await client.get(f"/api/v1/chat/sessions/{sess_id}/messages", headers=headers)
+            assert detail_stopped.status_code == 200
+            assert detail_stopped.json()["session"]["active_run"] is None
+            msgs_after_stop = detail_stopped.json()["messages"]
+            assert msgs_after_stop[-1]["sender_type"] == "agent"
+            assert msgs_after_stop[-1]["status"] == "stopped"
+
+            # 4. 恢复正常速度，调用 /regenerate/stream 原地重新生成
+            monkeypatch.setattr(sales_graph, "dispatcher_node", orig_dispatcher)
+            regen_events: list[dict] = []
+            async with client.stream(
+                "POST",
+                f"/api/v1/chat/sessions/{sess_id}/regenerate/stream",
+                headers=headers,
+                json={},
+            ) as regen_resp:
+                assert regen_resp.status_code == 200
+                async for line in regen_resp.aiter_lines():
+                    if line.startswith("data:"):
+                        regen_events.append(json.loads(line[5:].strip()))
+
+            assert any(e.get("type") == "done" for e in regen_events)
+            done_ev = next(e for e in regen_events if e.get("type") == "done")
+            assert done_ev["assistant_reply"]
+
+            # 5. 校验客户消息未重复生成，stopped 占位已被替换为 completed 回复
+            detail_final = await client.get(f"/api/v1/chat/sessions/{sess_id}/messages", headers=headers)
+            msgs_final = detail_final.json()["messages"]
+            cust_msgs = [m for m in msgs_final if m["sender_type"] == "customer"]
+            agent_msgs = [m for m in msgs_final if m["sender_type"] == "agent"]
+            assert len(cust_msgs) == 1
+            assert len(agent_msgs) == 1
+            assert agent_msgs[0]["status"] == "completed"
+    finally:
+        monkeypatch.setattr(sales_graph, "dispatcher_node", orig_dispatcher)
+        async with AsyncSessionLocal() as db:
+            sess_row = (await db.execute(select(ChatSession).where(ChatSession.id == sess_id))).scalar_one_or_none()
+            lead_id = sess_row.lead_id if sess_row else None
+            await db.execute(delete(ChatMessage).where(ChatMessage.session_id == sess_id))
+            await db.execute(delete(ChatSession).where(ChatSession.id == sess_id))
+            if lead_id:
+                from app.models.crm import LeadCustomer
+
+                await db.execute(delete(FollowUpSOP).where(FollowUpSOP.lead_id == lead_id))
+                await db.execute(delete(LeadCustomer).where(LeadCustomer.id == lead_id))
+            await db.commit()
+
+
 
 

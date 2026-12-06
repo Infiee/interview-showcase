@@ -957,92 +957,12 @@ async def resume_pricing_approval(
 
 
 async def stream_customer_turn(session_id: uuid.UUID, user_content: str) -> AsyncGenerator[dict[str, Any], None]:
-    """流式执行一轮客户对话：即时确认消息 -> LangGraph astream 实时推阶段/Token -> 落库并返回 done."""
-    async with AsyncSessionLocal() as db:
-        sess = (await db.execute(select(ChatSession).where(ChatSession.id == session_id))).scalar_one()
-        db.add(
-            ChatMessage(
-                tenant_id=sess.tenant_id,
-                session_id=sess.id,
-                sender_type="customer",
-                sender_name=sess.title.split("-")[0].strip() or "甲方代表",
-                content=user_content,
-            )
-        )
-        lead_memory = ""
-        if sess.lead_id:
-            lead = (await db.execute(select(LeadCustomer).where(LeadCustomer.id == sess.lead_id))).scalar_one_or_none()
-            if lead:
-                lead_memory = lead.long_term_memory
-        sess_snapshot = {
-            "id": sess.id,
-            "tenant_id": str(sess.tenant_id),
-            "thread_id": sess.thread_id,
-            "mode": sess.mode,
-            "lead_id": str(sess.lead_id) if sess.lead_id else None,
-            "title": sess.title,
-            "extracted_profile": dict(sess.extracted_profile or {}),
-            "rag_citations": list(sess.rag_citations or []),
-            "intent_level": sess.intent_level or "B",
-        }
-        await db.commit()
+    """流式执行一轮客户对话：委托解耦后台 RunManager + Redis Streams，支持断线续流与状态持久化."""
+    from app.agents.stream_manager import start_customer_turn_run, subscribe_run_events
 
-    yield {"type": "ack", "session_id": str(sess_snapshot["id"])}
-
-    if sess_snapshot["mode"] == "human_takeover":
-        yield {"type": "done", "mode": "human_takeover", "pending_interrupt": None, "assistant_reply": None}
-        return
-
-    saver = await checkpointer_manager.startup()
-    graph = build_sales_graph(saver)
-    lf_trace_id = make_langfuse_trace_id()
-    trace_id = f"tr_sales_{lf_trace_id[:10]}"
-
-    input_state: dict[str, Any] = {
-        "messages": [HumanMessage(content=user_content)],
-        "trace_id": trace_id,
-        "langfuse_trace_id": lf_trace_id,
-        "tenant_id": sess_snapshot["tenant_id"],
-        "session_id": str(sess_snapshot["id"]),
-        "lead_id": sess_snapshot["lead_id"],
-        "customer_name": sess_snapshot["title"],
-        "long_term_memory": lead_memory,
-        "extracted_profile": sess_snapshot["extracted_profile"],
-        "rag_citations": sess_snapshot["rag_citations"],
-        "intent_level": sess_snapshot["intent_level"],
-        "handoff_triggered": False,
-        "tool_trace": [],
-    }
-
-    final_state: dict[str, Any] = dict(input_state)
-    async with langfuse_trace_context(
-        name="sales_agent_stream_turn",
-        trace_id=lf_trace_id,
-        as_type="agent",
-        user_id=sess_snapshot["tenant_id"],
-        session_id=sess_snapshot["thread_id"],
-        tags=["sales_agent", "sse_stream"],
-        input_data={"message": user_content, "title": sess_snapshot["title"]},
-    ) as lf_ctx:
-        config: dict[str, Any] = {
-            "configurable": {"thread_id": sess_snapshot["thread_id"]},
-            "metadata": {
-                "langfuse_user_id": sess_snapshot["tenant_id"],
-                "langfuse_session_id": sess_snapshot["thread_id"],
-                "langfuse_tags": ["sales_agent", "sse_stream"],
-            },
-        }
-        if lf_ctx.callback_handler is not None:
-            config["callbacks"] = [lf_ctx.callback_handler]
-        async for mode, chunk in graph.astream(input_state, config=config, stream_mode=["custom", "values"]):
-            if mode == "custom":
-                yield chunk
-            elif mode == "values" and isinstance(chunk, dict):
-                final_state = chunk
-
-        outcome = await _persist_graph_outcome(sess_snapshot["id"], sess_snapshot["thread_id"], graph, final_state)
-        lf_ctx.update(output=outcome)
-    yield {"type": "done", **outcome}
+    run_meta = await start_customer_turn_run(session_id, user_content)
+    async for ev in subscribe_run_events(run_meta["run_id"], after_id="0-0"):
+        yield ev
 
 
 async def stream_resume_pricing_approval(
@@ -1051,78 +971,14 @@ async def stream_resume_pricing_approval(
     approved_rate: float | None,
     supervisor_note: str,
 ) -> AsyncGenerator[dict[str, Any], None]:
-    """流式恢复处于 interrupt() 挂起状态的 LangGraph Thread."""
-    from langgraph.types import Command
+    """流式恢复处于 interrupt() 挂起状态的 LangGraph Thread（支持断线续流）."""
+    from app.agents.stream_manager import start_hitl_resume_run, subscribe_run_events
 
-    async with AsyncSessionLocal() as db:
-        sess = (await db.execute(select(ChatSession).where(ChatSession.id == session_id))).scalar_one()
-        sess_id = sess.id
-        tenant_id = sess.tenant_id
-        thread_id = sess.thread_id
-        fallback_state: dict[str, Any] = {
-            "extracted_profile": dict(sess.extracted_profile or {}),
-            "rag_citations": list(sess.rag_citations or []),
-            "intent_level": sess.intent_level or "S",
-            "lead_id": str(sess.lead_id) if sess.lead_id else None,
-        }
-
-    saver = await checkpointer_manager.startup()
-    graph = build_sales_graph(saver)
-    lf_trace_id = make_langfuse_trace_id()
-    trace_id = f"tr_res_{lf_trace_id[:10]}"
-
-    resume_payload = {
-        "approved": approved,
-        "approved_rate": approved_rate,
-        "supervisor_note": supervisor_note,
-    }
-    yield {
-        "type": "stage",
-        "stage": "resuming",
-        "label": "主管审批已提交，正在恢复 LangGraph 状态机并生成回复...",
-    }
-    await emit_dispatch_log(
-        trace_id=trace_id,
-        tenant_id=tenant_id,
-        session_id=sess_id,
-        source_agent="主管审批兜底(HITL)",
-        target_agent="商务对话Agent",
-        event_type="ApprovalResumed",
-        span_type="guardrail",
-        step_name="主管审批结果恢复状态机",
-        status="success",
-        model_used="langgraph-command-resume",
-        langfuse_trace_id=lf_trace_id,
-        payload=resume_payload,
-        input_payload=resume_payload,
+    run_meta = await start_hitl_resume_run(
+        session_id,
+        approved=approved,
+        approved_rate=approved_rate,
+        supervisor_note=supervisor_note,
     )
-
-    final_state: dict[str, Any] = {**fallback_state, "trace_id": trace_id, "langfuse_trace_id": lf_trace_id}
-    async with langfuse_trace_context(
-        name="sales_agent_hitl_stream_resume",
-        trace_id=lf_trace_id,
-        as_type="agent",
-        user_id=str(tenant_id),
-        session_id=thread_id,
-        tags=["sales_agent", "hitl_resume", "sse_stream"],
-        input_data=resume_payload,
-    ) as lf_ctx:
-        config: dict[str, Any] = {
-            "configurable": {"thread_id": thread_id},
-            "metadata": {
-                "langfuse_user_id": str(tenant_id),
-                "langfuse_session_id": thread_id,
-                "langfuse_tags": ["sales_agent", "hitl_resume"],
-            },
-        }
-        if lf_ctx.callback_handler is not None:
-            config["callbacks"] = [lf_ctx.callback_handler]
-        async for mode, chunk in graph.astream(Command(resume=resume_payload), config=config, stream_mode=["custom", "values"]):
-            if mode == "custom":
-                yield chunk
-            elif mode == "values" and isinstance(chunk, dict):
-                final_state = chunk
-
-        outcome = await _persist_graph_outcome(sess_id, thread_id, graph, final_state)
-        lf_ctx.update(output=outcome)
-    yield {"type": "done", **outcome}
+    async for ev in subscribe_run_events(run_meta["run_id"], after_id="0-0"):
+        yield ev
