@@ -25,6 +25,11 @@ class Settings(BaseSettings):
     MILVUS_URI: str = "http://standalone:19530"
     MILVUS_COLLECTION: str = "ad_knowledge_base"
 
+    ELASTICSEARCH_URL: str = "http://elasticsearch:9200"
+    ELASTICSEARCH_ENABLED: bool = True
+    ES_KNOWLEDGE_INDEX: str = "adnexus_knowledge_chunks"
+    ES_CHAT_INDEX: str = "adnexus_chat_messages"
+
     LLM_PRIMARY_BASE_URL: str = "https://api.deepseek.com/v1"
     LLM_PRIMARY_API_KEY: str = ""
     LLM_PRIMARY_MODEL: str = "deepseek-chat"

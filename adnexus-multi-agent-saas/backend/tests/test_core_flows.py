@@ -213,7 +213,14 @@ async def test_knowledge_rag_ablation_and_chunk_lifecycle():
             )
             assert cmp_res.status_code == 200
             strategies = cmp_res.json()["strategies"]
-            assert [s["mode"] for s in strategies] == ["dense_only", "bm25_only", "hybrid_rrf", "hybrid_rerank"]
+            assert [s["mode"] for s in strategies] == [
+                "dense_only",
+                "bm25_only",
+                "es_bm25",
+                "hybrid_rrf",
+                "hybrid_rerank",
+                "es_milvus_hybrid_rerank",
+            ]
         finally:
             if created_id:
                 del_res = await client.delete(f"/api/v1/knowledge/documents/{created_id}", headers=headers)
@@ -781,6 +788,307 @@ async def test_chat_session_mutex_stop_and_regenerate(monkeypatch):
 
                 await db.execute(delete(FollowUpSOP).where(FollowUpSOP.lead_id == lead_id))
                 await db.execute(delete(LeadCustomer).where(LeadCustomer.id == lead_id))
+            await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_es_knowledge_dual_write_heterogeneous_rag_and_visibility():
+    """验证 Elasticsearch 8.17 健康探针、知识库双写、es_bm25/es_milvus_hybrid_rerank 6 路消融及公开/内部隔离."""
+    import httpx
+    from app.main import app
+
+    await init_db_and_rls()
+    await seed_all_if_empty()
+    milvus_rag.ensure_collection()
+
+    tag = uuid.uuid4().hex[:8]
+    pub_marker = f"espubtok_{tag}"
+    priv_marker = f"esprivtok_{tag}"
+    pub_id: str | None = None
+    priv_id: str | None = None
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver", timeout=45.0
+    ) as client:
+        # Note: in host-side pytest via ASGI against localhost, ES runs in Docker exposing :9200;
+        # Inside Docker container (`docker-compose exec backend pytest`), ELASTICSEARCH_URL=http://elasticsearch:9200.
+        health_res = await client.get("/api/v1/health")
+        assert health_res.status_code == 200
+        assert health_res.json()["elasticsearch"] is True
+
+        adm_login = await client.post("/api/v1/auth/switch-persona", json={"email": "director@adnexus.cn"})
+        adv_login = await client.post("/api/v1/auth/switch-persona", json={"email": "chen@xingchen.tv"})
+        adm_headers = {"Authorization": f"Bearer {adm_login.json()['access_token']}"}
+        adv_headers = {"Authorization": f"Bearer {adv_login.json()['access_token']}"}
+
+        try:
+            pub_res = await client.post(
+                "/api/v1/knowledge/documents",
+                headers=adm_headers,
+                json={
+                    "title": f"公开测试文档 {pub_marker}",
+                    "category": "技术联调",
+                    "visibility": "public",
+                    "source_type": "manual",
+                    "chunk_size": 300,
+                    "chunk_overlap": 40,
+                    "content": f"这是一份公开 S2S 联调手册，包含核心标识符 {pub_marker} 与 T+3 结算说明。",
+                },
+            )
+            assert pub_res.status_code == 200
+            pub_id = pub_res.json()["id"]
+            assert pub_res.json()["es_synced"] is True
+
+            priv_res = await client.post(
+                "/api/v1/knowledge/documents",
+                headers=adm_headers,
+                json={
+                    "title": f"内部底价文档 {priv_marker}",
+                    "category": "风控与底价",
+                    "visibility": "internal",
+                    "source_type": "manual",
+                    "chunk_size": 300,
+                    "chunk_overlap": 40,
+                    "content": f"这是一份内部机密政策文档，专有代号 {priv_marker} 仅供内部团队检索。",
+                },
+            )
+            assert priv_res.status_code == 200
+            priv_id = priv_res.json()["id"]
+            assert priv_res.json()["es_synced"] is True
+
+            # 1. 纯 ES 倒排检索验证 Title^3 命中、高亮与分类聚合
+            es_only = await client.post(
+                "/api/v1/knowledge/retrieve",
+                headers=adm_headers,
+                json={"query": priv_marker, "mode": "es_bm25", "top_k": 5},
+            )
+            assert es_only.status_code == 200
+            es_body = es_only.json()
+            assert es_body["es_online"] is True
+            assert es_body["es_fallback"] is False
+            assert len(es_body["hits"]) >= 1
+            assert es_body["hits"][0]["doc_id"] == priv_id
+            assert any("<mark>" in hl for hl in es_body["hits"][0]["highlights"])
+            assert len(es_body["category_buckets"]) >= 1
+
+            # 2. ES + Milvus 跨引擎异构 RRF + Rerank 验证双路排名融合
+            cross_res = await client.post(
+                "/api/v1/knowledge/retrieve",
+                headers=adm_headers,
+                json={"query": pub_marker, "mode": "es_milvus_hybrid_rerank", "top_k": 5},
+            )
+            assert cross_res.status_code == 200
+            cross_body = cross_res.json()
+            assert cross_body["es_online"] is True
+            assert len(cross_body["hits"]) >= 1
+            matched_pub = next((h for h in cross_body["hits"] if h["doc_id"] == pub_id), None)
+            assert matched_pub is not None
+            assert matched_pub["es_rank"] is not None
+            assert matched_pub["dense_rank"] is not None
+
+            # 3. 6 路多引擎消融对比验证
+            cmp_res = await client.post(
+                "/api/v1/knowledge/compare",
+                headers=adm_headers,
+                json={"query": pub_marker, "top_k": 3},
+            )
+            assert cmp_res.status_code == 200
+            cmp_modes = [s["mode"] for s in cmp_res.json()["strategies"]]
+            assert len(cmp_modes) == 6
+            assert "es_bm25" in cmp_modes
+            assert "es_milvus_hybrid_rerank" in cmp_modes
+
+            # 4. 广告主视角下，ES 检索与跨引擎检索均严格隔离 internal 文档
+            for check_mode in ("es_bm25", "es_milvus_hybrid_rerank"):
+                adv_priv = await client.post(
+                    "/api/v1/knowledge/retrieve",
+                    headers=adv_headers,
+                    json={"query": priv_marker, "mode": check_mode, "top_k": 5},
+                )
+                assert adv_priv.status_code == 200
+                assert all(h["doc_id"] != priv_id for h in adv_priv.json()["hits"])
+
+                adv_pub = await client.post(
+                    "/api/v1/knowledge/retrieve",
+                    headers=adv_headers,
+                    json={"query": pub_marker, "mode": check_mode, "top_k": 5},
+                )
+                assert adv_pub.status_code == 200
+                assert any(h["doc_id"] == pub_id for h in adv_pub.json()["hits"])
+        finally:
+            for did in (pub_id, priv_id):
+                if did:
+                    await client.delete(f"/api/v1/knowledge/documents/{did}", headers=adm_headers)
+
+
+@pytest.mark.asyncio
+async def test_es_chat_message_search_and_tenant_isolation():
+    """验证 Elasticsearch 多租户聊天消息全文高亮搜索与租户硬隔离."""
+    import httpx
+    from sqlalchemy import delete
+    from app.main import app
+    from app.models.agent import ChatMessage
+    from app.rag.es_service import es_service
+
+    await init_db_and_rls()
+    await seed_all_if_empty()
+
+    tag = uuid.uuid4().hex[:8]
+    star_kw = f"starchatkw_{tag}"
+    game_kw = f"gamechatkw_{tag}"
+    title_only_kw = f"titleonlykw_{tag}"
+    star_sess_id: uuid.UUID | None = None
+    game_sess_id: uuid.UUID | None = None
+
+    async with AsyncSessionLocal() as db:
+        t_star = (await db.execute(select(Tenant).where(Tenant.code == "xingchen_drama"))).scalar_one()
+        t_game = (await db.execute(select(Tenant).where(Tenant.code == "aurora_game"))).scalar_one()
+
+        s_star = ChatSession(
+            tenant_id=t_star.id,
+            thread_id=f"test_es_chat_s_{tag}",
+            title=f"自动化测试-星辰ES检索会话-{title_only_kw}",
+            mode="agent_auto",
+            intent_level="A",
+        )
+        s_game = ChatSession(
+            tenant_id=t_game.id,
+            thread_id=f"test_es_chat_g_{tag}",
+            title="自动化测试-极光ES检索会话",
+            mode="agent_auto",
+            intent_level="A",
+        )
+        db.add_all([s_star, s_game])
+        await db.flush()
+        star_sess_id = s_star.id
+        game_sess_id = s_game.id
+
+        m_star = ChatMessage(
+            tenant_id=t_star.id,
+            session_id=s_star.id,
+            sender_type="customer",
+            sender_name="陈总",
+            content=f"请问短剧 CPS 包含专属测试凭证 {star_kw} 吗？",
+            status="completed",
+        )
+        m_title_only = ChatMessage(
+            tenant_id=t_star.id,
+            session_id=s_star.id,
+            sender_type="system",
+            sender_name="调度中枢",
+            content="已切换会话状态：仅标题包含关键字但系统提示正文不包含。",
+            status="completed",
+        )
+        m_game = ChatMessage(
+            tenant_id=t_game.id,
+            session_id=s_game.id,
+            sender_type="customer",
+            sender_name="李总",
+            content=f"极光手游 CPA 想咨询专属合作暗号 {game_kw}。",
+            status="completed",
+        )
+        db.add_all([m_star, m_title_only, m_game])
+        await db.commit()
+        await db.refresh(m_star)
+        await db.refresh(m_title_only)
+        await db.refresh(m_game)
+
+        await es_service.ensure_indices()
+        assert await es_service.index_chat_message(
+            message_id=m_star.id,
+            session_id=s_star.id,
+            tenant_id=t_star.id,
+            session_title=s_star.title,
+            sender_type=m_star.sender_type,
+            sender_name=m_star.sender_name,
+            content=m_star.content,
+            status="completed",
+            created_at=m_star.created_at,
+        )
+        assert await es_service.index_chat_message(
+            message_id=m_title_only.id,
+            session_id=s_star.id,
+            tenant_id=t_star.id,
+            session_title=s_star.title,
+            sender_type=m_title_only.sender_type,
+            sender_name=m_title_only.sender_name,
+            content=m_title_only.content,
+            status="completed",
+            created_at=m_title_only.created_at,
+        )
+        assert await es_service.index_chat_message(
+            message_id=m_game.id,
+            session_id=s_game.id,
+            tenant_id=t_game.id,
+            session_title=s_game.title,
+            sender_type=m_game.sender_type,
+            sender_name=m_game.sender_name,
+            content=m_game.content,
+            status="completed",
+            created_at=m_game.created_at,
+        )
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver", timeout=30.0
+        ) as client:
+            adm_login = await client.post("/api/v1/auth/switch-persona", json={"email": "director@adnexus.cn"})
+            star_login = await client.post("/api/v1/auth/switch-persona", json={"email": "chen@xingchen.tv"})
+            adm_headers = {"Authorization": f"Bearer {adm_login.json()['access_token']}"}
+            star_headers = {"Authorization": f"Bearer {star_login.json()['access_token']}"}
+
+            # 1. 内部超管可搜到任意租户会话并获得 <mark> 高亮
+            adm_hit = await client.get(
+                "/api/v1/chat/messages/search",
+                headers=adm_headers,
+                params={"q": game_kw},
+            )
+            assert adm_hit.status_code == 200
+            adm_body = adm_hit.json()
+            assert adm_body["engine"] == "elasticsearch"
+            assert adm_body["total"] >= 1
+            assert "<mark>" in adm_body["hits"][0]["highlight"]
+
+            # 2. 星辰短剧甲方搜不到极光手游消息（strict tenant_id Term Filter），能搜到自己租户消息
+            cross_blocked = await client.get(
+                "/api/v1/chat/messages/search",
+                headers=star_headers,
+                params={"q": game_kw},
+            )
+            assert cross_blocked.status_code == 200
+            assert cross_blocked.json()["engine"] == "elasticsearch"
+            assert cross_blocked.json()["total"] == 0
+            assert len(cross_blocked.json()["hits"]) == 0
+
+            own_hit = await client.get(
+                "/api/v1/chat/messages/search",
+                headers=star_headers,
+                params={"q": star_kw},
+            )
+            assert own_hit.status_code == 200
+            assert own_hit.json()["engine"] == "elasticsearch"
+            assert len(own_hit.json()["hits"]) >= 1
+            assert own_hit.json()["hits"][0]["session_id"] == str(star_sess_id)
+
+            # 3. 仅 session_title 命中但正文不匹配的噪声消息不得被 ES 召回
+            title_only_res = await client.get(
+                "/api/v1/chat/messages/search",
+                headers=star_headers,
+                params={"q": title_only_kw},
+            )
+            assert title_only_res.status_code == 200
+            assert title_only_res.json()["engine"] == "elasticsearch"
+            assert title_only_res.json()["total"] == 0
+            assert len(title_only_res.json()["hits"]) == 0
+    finally:
+        for sid in (star_sess_id, game_sess_id):
+            if sid:
+                await es_service.delete_session_messages(str(sid))
+        async with AsyncSessionLocal() as db:
+            for sid in (star_sess_id, game_sess_id):
+                if sid:
+                    await db.execute(delete(ChatMessage).where(ChatMessage.session_id == sid))
+                    await db.execute(delete(ChatSession).where(ChatSession.id == sid))
             await db.commit()
 
 

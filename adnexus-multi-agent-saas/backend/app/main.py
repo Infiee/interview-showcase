@@ -23,6 +23,7 @@ from app.core.database import AsyncSessionLocal, init_db_and_rls
 from app.core.langfuse_tracing import shutdown_langfuse
 from app.core.redis_client import get_async_redis
 from app.mcp.server import mcp_api_router, mcp_router
+from app.rag.es_service import es_service
 from app.seed.init_seed import seed_all_if_empty
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -34,6 +35,10 @@ async def lifespan(_app: FastAPI):
     await init_db_and_rls()
     await checkpointer_manager.startup()
     await seed_all_if_empty()
+    try:
+        await es_service.bootstrap_and_backfill()
+    except Exception as exc:
+        logger.warning("ES startup backfill skipped: %s", exc)
     yield
     shutdown_langfuse()
     await checkpointer_manager.shutdown()
@@ -71,10 +76,16 @@ async def health_check():
         redis_ok = bool(await get_async_redis().ping())
     except Exception:
         pass
+    es_ok = False
+    try:
+        es_ok = await es_service.ping()
+    except Exception:
+        pass
     return {
         "status": "healthy" if (pg_ok and redis_ok) else "degraded",
         "postgres": pg_ok,
         "redis": redis_ok,
+        "elasticsearch": es_ok,
         "app": settings.APP_NAME,
     }
 

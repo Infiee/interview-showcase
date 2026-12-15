@@ -1,26 +1,31 @@
-import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Bot,
   CheckCircle2,
   ChevronDown,
+  ChevronUp,
   Code2,
   FileSearch,
   Hand,
   Loader2,
   Plus,
   RotateCcw,
+  Search,
   Send,
   ShieldAlert,
   Sparkles,
   Square,
   Wifi,
+  WifiOff,
   Wrench,
+  X,
   XCircle,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { useAuthStore } from '@/stores/auth-store'
+import { parseMarkSegments } from '@/features/knowledge-rag/types'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardHeader, CardTitle } from '@/components/ui/card'
@@ -85,6 +90,27 @@ interface ChatMessageItem {
   tool_calls?: { tool: string; latency_ms: number }[] | null
   status?: 'completed' | 'stopped' | 'error'
   created_at: string
+}
+
+interface ChatSearchHitItem {
+  message_id: string
+  session_id: string
+  tenant_id: string
+  session_title: string
+  sender_type: string
+  sender_name: string
+  status: string
+  score: number
+  highlight: string
+  created_at: string
+}
+
+interface ChatSearchResponse {
+  query: string
+  engine: 'elasticsearch' | 'postgres_fallback'
+  took_ms: number
+  total: number
+  hits: ChatSearchHitItem[]
 }
 
 interface StreamToolItem {
@@ -153,13 +179,58 @@ const INTENT_STYLE: Record<string, string> = {
   C: 'bg-muted text-muted-foreground border-border',
 }
 
-function renderInlineMarkdown(text: string): React.ReactNode[] {
+function escapeRegExpLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function buildChatHighlightRegex(query: string): RegExp | null {
+  const cleaned = query.trim()
+  if (!cleaned) return null
+
+  const rawTokens = cleaned.split(/\s+/).filter(Boolean)
+  const uniqueTokens = Array.from(new Set([cleaned, ...rawTokens])).sort(
+    (a, b) => b.length - a.length
+  )
+  const patterns = uniqueTokens
+    .map((token) => {
+      const escaped = escapeRegExpLiteral(token)
+      return token.length > 1 ? escaped.replace(/%/g, '\\s*%') : escaped
+    })
+    .filter(Boolean)
+
+  if (patterns.length === 0) return null
+  return new RegExp(`(${patterns.join('|')})`, 'gi')
+}
+
+function renderTextWithQueryHighlight(
+  text: string,
+  highlightRegex?: RegExp | null
+): React.ReactNode {
+  if (!highlightRegex || !text) return text
+  const parts = text.split(highlightRegex)
+  if (parts.length <= 1) return text
+
+  return parts.map((part, idx) =>
+    idx % 2 === 1 && part ? (
+      <mark
+        key={idx}
+        className='rounded bg-amber-200/85 px-0.5 font-medium text-foreground dark:bg-amber-500/35'
+      >
+        {part}
+      </mark>
+    ) : (
+      <Fragment key={idx}>{part}</Fragment>
+    )
+  )
+}
+
+function renderInlineMarkdown(text: string, highlightRegex?: RegExp | null): React.ReactNode[] {
   const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g)
   return parts.map((part, idx) => {
     if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
       return (
         <strong key={idx} className='font-semibold text-foreground'>
-          {part.slice(2, -2)}
+          {renderTextWithQueryHighlight(part.slice(2, -2), highlightRegex)}
         </strong>
       )
     }
@@ -169,15 +240,21 @@ function renderInlineMarkdown(text: string): React.ReactNode[] {
           key={idx}
           className='rounded bg-secondary px-1 py-0.5 font-num text-[12px] text-foreground'
         >
-          {part.slice(1, -1)}
+          {renderTextWithQueryHighlight(part.slice(1, -1), highlightRegex)}
         </code>
       )
     }
-    return <Fragment key={idx}>{part}</Fragment>
+    return <Fragment key={idx}>{renderTextWithQueryHighlight(part, highlightRegex)}</Fragment>
   })
 }
 
-function FormattedChatContent({ content }: { content: string }) {
+function FormattedChatContent({
+  content,
+  highlightRegex,
+}: {
+  content: string
+  highlightRegex?: RegExp | null
+}) {
   const lines = content.split('\n')
   return (
     <div className='space-y-1.5 text-[13.5px] leading-relaxed text-foreground/95'>
@@ -187,14 +264,14 @@ function FormattedChatContent({ content }: { content: string }) {
         if (trimmed.startsWith('### ')) {
           return (
             <h4 key={idx} className='pt-1 text-xs font-semibold tracking-wide text-foreground'>
-              {renderInlineMarkdown(trimmed.slice(4))}
+              {renderInlineMarkdown(trimmed.slice(4), highlightRegex)}
             </h4>
           )
         }
         if (trimmed.startsWith('## ')) {
           return (
             <h3 key={idx} className='pt-1.5 text-sm font-semibold text-foreground'>
-              {renderInlineMarkdown(trimmed.slice(3))}
+              {renderInlineMarkdown(trimmed.slice(3), highlightRegex)}
             </h3>
           )
         }
@@ -204,7 +281,7 @@ function FormattedChatContent({ content }: { content: string }) {
               key={idx}
               className='border-s-2 border-[var(--brand-clay)]/50 ps-2.5 text-xs text-muted-foreground'
             >
-              {renderInlineMarkdown(trimmed.slice(2))}
+              {renderInlineMarkdown(trimmed.slice(2), highlightRegex)}
             </blockquote>
           )
         }
@@ -212,11 +289,13 @@ function FormattedChatContent({ content }: { content: string }) {
           return (
             <div key={idx} className='flex gap-2 ps-0.5'>
               <span className='select-none text-[var(--brand-clay)]'>•</span>
-              <span className='min-w-0 flex-1'>{renderInlineMarkdown(trimmed.slice(2))}</span>
+              <span className='min-w-0 flex-1'>
+                {renderInlineMarkdown(trimmed.slice(2), highlightRegex)}
+              </span>
             </div>
           )
         }
-        return <p key={idx}>{renderInlineMarkdown(line)}</p>
+        return <p key={idx}>{renderInlineMarkdown(line, highlightRegex)}</p>
       })}
     </div>
   )
@@ -553,6 +632,11 @@ export function ChatDesk() {
 
   const [selectedId, setSelectedId] = useState<string>('')
   const [inputText, setInputText] = useState('')
+  const [chatSearchInput, setChatSearchInput] = useState('')
+  const [debouncedChatQuery, setDebouncedChatQuery] = useState('')
+  const [isOnline, setIsOnline] = useState(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  )
   const [sendAs, setSendAs] = useState<'customer' | 'human_bd'>('customer')
   const [approvedRateInput, setApprovedRateInput] = useState('')
   const [supervisorNote, setSupervisorNote] = useState('核心大客户首单特批放行，匹配高ROI私域矩阵')
@@ -562,6 +646,9 @@ export function ChatDesk() {
   )
   const [dialogOpen, setDialogOpen] = useState(false)
   const [showRawJson, setShowRawJson] = useState(false)
+  const [focusedMessageId, setFocusedMessageId] = useState('')
+  const [activeHighlightTerm, setActiveHighlightTerm] = useState('')
+  const [scrollNonce, setScrollNonce] = useState(0)
 
   // 流式对话与断线重连状态
   const [isStreaming, setIsStreaming] = useState(false)
@@ -580,6 +667,7 @@ export function ChatDesk() {
   const [liveCitations, setLiveCitations] = useState<ChatSessionItem['rag_citations'] | null>(null)
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null)
+  const messageRowRefs = useRef<Record<string, HTMLDivElement | null>>({})
   const streamAbortRef = useRef<AbortController | null>(null)
   const attachedRunIdRef = useRef<string>('')
   const prevSessionIdRef = useRef<string>('')
@@ -607,8 +695,97 @@ export function ChatDesk() {
   const isCurrentSessionStreaming = isStreaming && streamingSessionId === activeSessionId
 
   useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedChatQuery(chatSearchInput.trim())
+    }, 300)
+    return () => window.clearTimeout(timer)
+  }, [chatSearchInput])
+
+  const { data: chatSearchRes, isFetching: chatSearchFetching } = useQuery({
+    queryKey: ['chat-search', debouncedChatQuery, user?.id],
+    enabled: debouncedChatQuery.length > 0,
+    queryFn: async () =>
+      (
+        await api.get<ChatSearchResponse>('/chat/messages/search', {
+          params: { q: debouncedChatQuery, limit: 30 },
+        })
+      ).data,
+  })
+
+  const groupedSearchHits = useMemo(() => {
+    const hits = chatSearchRes?.hits ?? []
+    const map = new Map<
+      string,
+      { session_id: string; session_title: string; hits: ChatSearchHitItem[] }
+    >()
+    for (const hit of hits) {
+      let group = map.get(hit.session_id)
+      if (!group) {
+        group = {
+          session_id: hit.session_id,
+          session_title: hit.session_title,
+          hits: [],
+        }
+        map.set(hit.session_id, group)
+      }
+      group.hits.push(hit)
+    }
+    return Array.from(map.values())
+  }, [chatSearchRes?.hits])
+
+  const clearChatSearch = useCallback(() => {
+    setChatSearchInput('')
+    setDebouncedChatQuery('')
+    setFocusedMessageId('')
+    setActiveHighlightTerm('')
+  }, [])
+
+  const jumpToMessage = useCallback(
+    (sessionId: string, messageId: string, highlightQuery?: string) => {
+      setSelectedId(sessionId)
+      setFocusedMessageId(messageId)
+      setActiveHighlightTerm((highlightQuery ?? debouncedChatQuery).trim())
+      setScrollNonce((n) => n + 1)
+    },
+    [debouncedChatQuery]
+  )
+
+  const setMessageRowRef = useCallback((msgId: string, el: HTMLDivElement | null) => {
+    if (el) {
+      messageRowRefs.current[msgId] = el
+    } else {
+      delete messageRowRefs.current[msgId]
+    }
+  }, [])
+
+  useEffect(() => {
+    if (focusedMessageId && !isCurrentSessionStreaming) return
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [detail?.messages.length, optimisticCustomerMsg?.id, streamDraftText, streamStageLabel])
+  }, [
+    detail?.messages.length,
+    focusedMessageId,
+    isCurrentSessionStreaming,
+    optimisticCustomerMsg?.id,
+    streamDraftText,
+    streamStageLabel,
+  ])
+
+  useEffect(() => {
+    if (!focusedMessageId || !activeSessionId) return
+    if (detail?.session?.id !== activeSessionId) return
+    const targetEl = messageRowRefs.current[focusedMessageId]
+    if (!targetEl) return
+    const rafId = window.requestAnimationFrame(() => {
+      targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    })
+    return () => window.cancelAnimationFrame(rafId)
+  }, [
+    activeSessionId,
+    detail?.messages.length,
+    detail?.session?.id,
+    focusedMessageId,
+    scrollNonce,
+  ])
 
   const resetStreamOverlay = useCallback(() => {
     setIsStreaming(false)
@@ -654,6 +831,28 @@ export function ChatDesk() {
     },
     [queryClient]
   )
+
+  // 监听浏览器原生 online / offline 状态：断网警示并在联网瞬间自动同步最新消息与活跃流
+  useEffect(() => {
+    const handleOffline = () => {
+      setIsOnline(false)
+      toast.warning('当前浏览器网络连接已断开，后台任务仍会继续完成')
+    }
+    const handleOnline = () => {
+      setIsOnline(true)
+      toast.success('网络已恢复，正在同步最新会话与实时流...')
+      void queryClient.invalidateQueries({ queryKey: ['chat-sessions'] })
+      if (activeSessionId) {
+        void queryClient.invalidateQueries({ queryKey: ['chat-messages', activeSessionId] })
+      }
+    }
+    window.addEventListener('offline', handleOffline)
+    window.addEventListener('online', handleOnline)
+    return () => {
+      window.removeEventListener('offline', handleOffline)
+      window.removeEventListener('online', handleOnline)
+    }
+  }, [activeSessionId, queryClient])
 
   const handleStreamEvent = useCallback((ev: SseEvent) => {
     switch (ev.type) {
@@ -795,6 +994,8 @@ export function ChatDesk() {
   ) => {
     if (!targetSessionId || !content.trim() || isStreaming) return
 
+    setFocusedMessageId('')
+    setActiveHighlightTerm('')
     streamAbortRef.current?.abort()
     const controller = new AbortController()
     streamAbortRef.current = controller
@@ -818,6 +1019,7 @@ export function ChatDesk() {
     setStreamTools([])
 
     let handedOffToAttach = false
+    let receivedRunId = false
     try {
       const res = await streamWithAutoReconnect({
         sessionId: targetSessionId,
@@ -827,6 +1029,7 @@ export function ChatDesk() {
         signal: controller.signal,
         onEvent: handleStreamEvent,
         onRunDetected: (runId) => {
+          receivedRunId = true
           attachedRunIdRef.current = runId
         },
         onReconnecting: (attempt) =>
@@ -849,7 +1052,12 @@ export function ChatDesk() {
         return
       }
       if (!controller.signal.aborted) {
-        toast.error('流式对话连接中断，已保留后台任务并同步会话状态')
+        if (!receivedRunId) {
+          setInputText((prev) => prev || content)
+          toast.error('发送请求未到达服务端，已为您保留输入草稿')
+        } else {
+          toast.error('流式对话连接中断，已保留后台任务并同步会话状态')
+        }
         await invalidateAfterStream(targetSessionId)
       }
     } finally {
@@ -862,6 +1070,10 @@ export function ChatDesk() {
   const handleSendClick = () => {
     const text = inputText.trim()
     if (!text || !activeSessionId || isStreaming) return
+    if (!isOnline) {
+      toast.warning('当前网络已断开，已为您保留输入内容，恢复连接后可继续发送')
+      return
+    }
     setInputText('')
     void runStreamTurn(activeSessionId, text, sendAs)
   }
@@ -880,6 +1092,8 @@ export function ChatDesk() {
 
   const handleRegenerateClick = async () => {
     if (!activeSessionId || isStreaming) return
+    setFocusedMessageId('')
+    setActiveHighlightTerm('')
     streamAbortRef.current?.abort()
     const controller = new AbortController()
     streamAbortRef.current = controller
@@ -1046,6 +1260,34 @@ export function ChatDesk() {
     displayedMessages.push(optimisticCustomerMsg)
   }
 
+  const activeHighlightRegex = useMemo(
+    () => buildChatHighlightRegex(activeHighlightTerm),
+    [activeHighlightTerm]
+  )
+
+  const sessionMatchedIds = useMemo(() => {
+    if (!activeHighlightRegex) return []
+    const testRegex = new RegExp(activeHighlightRegex.source, 'i')
+    return (detail?.messages ?? [])
+      .filter((m) => testRegex.test(m.content || ''))
+      .map((m) => m.id)
+  }, [detail?.messages, activeHighlightRegex])
+
+  const currentMatchIdx = focusedMessageId ? sessionMatchedIds.indexOf(focusedMessageId) : -1
+
+  const handleStepMatch = (direction: 'prev' | 'next') => {
+    if (sessionMatchedIds.length === 0) return
+    const nextIdx =
+      currentMatchIdx === -1
+        ? direction === 'next'
+          ? 0
+          : sessionMatchedIds.length - 1
+        : (currentMatchIdx + (direction === 'next' ? 1 : -1) + sessionMatchedIds.length) %
+          sessionMatchedIds.length
+    setFocusedMessageId(sessionMatchedIds[nextIdx])
+    setScrollNonce((n) => n + 1)
+  }
+
   const lastDisplayedMsg = displayedMessages[displayedMessages.length - 1]
   const canRegenerate =
     !isCurrentSessionStreaming &&
@@ -1126,60 +1368,179 @@ export function ChatDesk() {
 
       <Main className='h-[calc(100svh-4.5rem)] min-h-0 pb-3'>
         <div className='grid h-full min-h-0 gap-4 lg:grid-cols-12'>
-          {/* 左栏：紧凑会话队列 */}
+          {/* 左栏：紧凑会话队列 + ES 全文高亮检索 */}
           <Card className='flex min-h-0 min-w-0 flex-col gap-0 overflow-hidden p-0 lg:col-span-3'>
-            <CardHeader className='border-b px-4 py-3'>
+            <CardHeader className='space-y-2.5 border-b px-4 py-3'>
               <CardTitle className='flex items-center justify-between text-xs font-semibold uppercase tracking-wider text-muted-foreground'>
                 <span>商务会话队列</span>
                 <span className='font-num'>{sessions.length}</span>
               </CardTitle>
+              <div className='relative flex items-center'>
+                <Search className='pointer-events-none absolute start-2.5 h-3.5 w-3.5 text-muted-foreground' />
+                <Input
+                  value={chatSearchInput}
+                  onChange={(e) => {
+                    const val = e.target.value
+                    setChatSearchInput(val)
+                    if (!val.trim()) {
+                      setFocusedMessageId('')
+                      setActiveHighlightTerm('')
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      e.preventDefault()
+                      clearChatSearch()
+                    }
+                  }}
+                  placeholder='ES 搜历史聊天 (Esc 退出)'
+                  className='h-8 rounded-lg pe-7 ps-8 text-xs'
+                />
+                {chatSearchInput && (
+                  <button
+                    type='button'
+                    onClick={clearChatSearch}
+                    className='absolute end-2 text-muted-foreground hover:text-foreground'
+                    title='清空搜索并清除定位 (Esc)'
+                  >
+                    <X className='h-3.5 w-3.5' />
+                  </button>
+                )}
+              </div>
             </CardHeader>
             <div className='min-h-0 flex-1 overflow-y-auto'>
-              <div className='divide-y divide-border/70'>
-                {sessions.map((s) => {
-                  const meta = MODE_META[s.mode] ?? MODE_META.agent_auto
-                  const budget = s.extracted_profile?.daily_budget
-                  return (
-                    <button
-                      key={s.id}
-                      type='button'
-                      onClick={() => setSelectedId(s.id)}
-                      className={`w-full min-w-0 space-y-1.5 px-4 py-3 text-start transition-colors hover:bg-secondary/60 ${
-                        s.id === activeSessionId ? 'bg-secondary/90' : ''
-                      }`}
-                    >
-                      <div className='flex min-w-0 items-center justify-between gap-2'>
-                        <span className='min-w-0 flex-1 truncate text-[13px] font-semibold'>
-                          {s.title}
-                        </span>
-                        <span
-                          className={`shrink-0 rounded border px-1.5 py-0.5 font-num text-[10px] font-semibold ${
-                            INTENT_STYLE[s.intent_level] ?? INTENT_STYLE.B
-                          }`}
-                        >
-                          {s.intent_level}
-                        </span>
-                      </div>
-                      <div className='flex items-center justify-between text-[11px] text-muted-foreground'>
-                        {s.has_active_run || (isStreaming && streamingSessionId === s.id) ? (
-                          <span className='inline-flex items-center gap-1.5 font-medium text-[var(--brand-clay)]'>
-                            <span className='h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--brand-clay)]' />
-                            生成中...
+              {debouncedChatQuery ? (
+                <div className='divide-y divide-border/70'>
+                  <div className='flex items-center justify-between bg-secondary/40 px-4 py-1.5 text-[10.5px] text-muted-foreground'>
+                    <span>
+                      {chatSearchFetching
+                        ? '正在检索...'
+                        : `命中 ${groupedSearchHits.length} 个会话 · ${chatSearchRes?.total ?? 0} 条消息`}
+                    </span>
+                    {chatSearchRes && (
+                      <Badge variant='outline' className='font-num px-1.5 py-0 text-[10px]'>
+                        {chatSearchRes.engine === 'elasticsearch'
+                          ? `ES 8.17 · ${chatSearchRes.took_ms}ms`
+                          : 'PG 降级'}
+                      </Badge>
+                    )}
+                  </div>
+                  {groupedSearchHits.length === 0 && !chatSearchFetching ? (
+                    <div className='px-4 py-8 text-center text-xs text-muted-foreground'>
+                      未检索到匹配“{debouncedChatQuery}”的历史聊天记录
+                    </div>
+                  ) : (
+                    groupedSearchHits.map((group) => (
+                      <div key={group.session_id} className='bg-background/40'>
+                        <div className='flex items-center justify-between gap-2 bg-secondary/45 px-4 py-1.5'>
+                          <span className='min-w-0 flex-1 truncate text-[11.5px] font-semibold text-foreground'>
+                            {group.session_title}
                           </span>
-                        ) : (
-                          <span className='inline-flex items-center gap-1.5'>
-                            <span className={`h-1.5 w-1.5 rounded-full ${meta.dot}`} />
-                            {meta.label}
-                          </span>
-                        )}
-                        {budget != null && (
-                          <span className='font-num'>¥{Number(budget).toLocaleString()}/日</span>
-                        )}
+                          <Badge variant='outline' className='font-num shrink-0 px-1.5 py-0 text-[10px]'>
+                            {group.hits.length} 条命中
+                          </Badge>
+                        </div>
+                        <div className='divide-y divide-border/50'>
+                          {group.hits.map((hit) => {
+                            const isHitFocused = hit.message_id === focusedMessageId
+                            return (
+                              <button
+                                key={hit.message_id}
+                                type='button'
+                                onClick={() => jumpToMessage(hit.session_id, hit.message_id)}
+                                className={`w-full min-w-0 space-y-1 border-s-2 px-4 py-2 text-start transition-colors hover:bg-secondary/60 ${
+                                  isHitFocused
+                                    ? 'border-s-[var(--brand-clay)] bg-[var(--brand-clay-soft)]/35'
+                                    : 'border-s-transparent'
+                                }`}
+                              >
+                                <div className='flex items-center justify-between gap-2'>
+                                  <Badge variant='secondary' className='shrink-0 px-1.5 py-0 text-[10px]'>
+                                    {hit.sender_type === 'customer'
+                                      ? '甲方'
+                                      : hit.sender_type === 'agent'
+                                        ? 'Agent'
+                                        : hit.sender_name}
+                                  </Badge>
+                                  {isHitFocused && (
+                                    <span className='text-[10px] font-medium text-[var(--brand-clay)]'>
+                                      当前定位
+                                    </span>
+                                  )}
+                                </div>
+                                <p className='line-clamp-2 break-words text-[11px] leading-relaxed text-muted-foreground'>
+                                  {parseMarkSegments(hit.highlight).map((seg, sIdx) =>
+                                    seg.highlight ? (
+                                      <mark
+                                        key={sIdx}
+                                        className='rounded-xs bg-[var(--brand-clay-soft)] px-0.5 font-medium text-[var(--brand-clay)]'
+                                      >
+                                        {seg.text}
+                                      </mark>
+                                    ) : (
+                                      <Fragment key={sIdx}>{seg.text}</Fragment>
+                                    )
+                                  )}
+                                </p>
+                              </button>
+                            )
+                          })}
+                        </div>
                       </div>
-                    </button>
-                  )
-                })}
-              </div>
+                    ))
+                  )}
+                </div>
+              ) : (
+                <div className='divide-y divide-border/70'>
+                  {sessions.map((s) => {
+                    const meta = MODE_META[s.mode] ?? MODE_META.agent_auto
+                    const budget = s.extracted_profile?.daily_budget
+                    return (
+                      <button
+                        key={s.id}
+                        type='button'
+                        onClick={() => {
+                          setSelectedId(s.id)
+                          setFocusedMessageId('')
+                          setActiveHighlightTerm('')
+                        }}
+                        className={`w-full min-w-0 space-y-1.5 px-4 py-3 text-start transition-colors hover:bg-secondary/60 ${
+                          s.id === activeSessionId ? 'bg-secondary/90' : ''
+                        }`}
+                      >
+                        <div className='flex min-w-0 items-center justify-between gap-2'>
+                          <span className='min-w-0 flex-1 truncate text-[13px] font-semibold'>
+                            {s.title}
+                          </span>
+                          <span
+                            className={`shrink-0 rounded border px-1.5 py-0.5 font-num text-[10px] font-semibold ${
+                              INTENT_STYLE[s.intent_level] ?? INTENT_STYLE.B
+                            }`}
+                          >
+                            {s.intent_level}
+                          </span>
+                        </div>
+                        <div className='flex items-center justify-between text-[11px] text-muted-foreground'>
+                          {s.has_active_run || (isStreaming && streamingSessionId === s.id) ? (
+                            <span className='inline-flex items-center gap-1.5 font-medium text-[var(--brand-clay)]'>
+                              <span className='h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--brand-clay)]' />
+                              生成中...
+                            </span>
+                          ) : (
+                            <span className='inline-flex items-center gap-1.5'>
+                              <span className={`h-1.5 w-1.5 rounded-full ${meta.dot}`} />
+                              {meta.label}
+                            </span>
+                          )}
+                          {budget != null && (
+                            <span className='font-num'>¥{Number(budget).toLocaleString()}/日</span>
+                          )}
+                        </div>
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
             </div>
           </Card>
 
@@ -1209,39 +1570,144 @@ export function ChatDesk() {
               )}
             </CardHeader>
 
+            {!isOnline && (
+              <div className='flex items-center gap-2 border-b border-amber-500/35 bg-amber-500/12 px-4 py-2 text-xs text-amber-800 dark:text-amber-300'>
+                <WifiOff className='h-3.5 w-3.5 shrink-0' />
+                <span>当前网络已断开，恢复后将自动同步后台进度与重连实时流</span>
+              </div>
+            )}
+
+            {activeHighlightTerm && sessionMatchedIds.length > 0 && (
+              <div className='flex shrink-0 items-center justify-between gap-2 border-b border-amber-500/25 bg-amber-500/10 px-4 py-1.5 text-xs'>
+                <div className='flex min-w-0 items-center gap-1.5 text-amber-800 dark:text-amber-300'>
+                  <FileSearch className='h-3.5 w-3.5 shrink-0' />
+                  <strong className='max-w-[96px] truncate font-semibold'>
+                    “{activeHighlightTerm}”
+                  </strong>
+                  <span className='shrink-0'>
+                    会话内匹配{' '}
+                    <span className='font-num font-semibold'>
+                      {currentMatchIdx >= 0 ? currentMatchIdx + 1 : 1} / {sessionMatchedIds.length}
+                    </span>{' '}
+                    处
+                  </span>
+                </div>
+                <div className='flex shrink-0 items-center gap-1'>
+                  <Button
+                    type='button'
+                    variant='outline'
+                    size='sm'
+                    disabled={sessionMatchedIds.length <= 1}
+                    onClick={() => handleStepMatch('prev')}
+                    className='h-6 gap-0.5 rounded-md px-2 text-[11px]'
+                  >
+                    <ChevronUp className='h-3 w-3' />
+                    <span>上一条</span>
+                  </Button>
+                  <Button
+                    type='button'
+                    variant='outline'
+                    size='sm'
+                    disabled={sessionMatchedIds.length <= 1}
+                    onClick={() => handleStepMatch('next')}
+                    className='h-6 gap-0.5 rounded-md px-2 text-[11px]'
+                  >
+                    <ChevronDown className='h-3 w-3' />
+                    <span>下一条</span>
+                  </Button>
+                  <Button
+                    type='button'
+                    variant='ghost'
+                    size='sm'
+                    onClick={() => {
+                      setFocusedMessageId('')
+                      setActiveHighlightTerm('')
+                    }}
+                    className='h-6 rounded-md px-2 text-[11px] text-muted-foreground hover:text-foreground'
+                  >
+                    清除定位
+                  </Button>
+                </div>
+              </div>
+            )}
+
             <div className='min-h-0 flex-1 overflow-y-auto px-4 py-4'>
               <div className='space-y-4'>
                 {displayedMessages.map((m) => {
                   const isCustomer = m.sender_type === 'customer'
                   const isSystem = m.sender_type === 'system'
+                  const isFocused = Boolean(focusedMessageId && m.id === focusedMessageId)
                   if (isSystem) {
                     return (
                       <div
                         key={m.id}
-                        className='rounded-lg border border-amber-500/30 bg-amber-500/8 px-3 py-2 text-xs text-amber-800 dark:text-amber-300'
+                        data-message-id={m.id}
+                        ref={(el) => setMessageRowRef(m.id, el)}
+                        className={`rounded-lg border px-3 py-2 text-xs text-amber-800 transition-all dark:text-amber-300 ${
+                          isFocused
+                            ? 'border-[var(--brand-clay)] bg-amber-500/15 ring-2 ring-[var(--brand-clay)]/70'
+                            : 'border-amber-500/30 bg-amber-500/8'
+                        }`}
                       >
-                        <span className='font-semibold'>[{m.sender_name}] </span>
-                        {m.content}
+                        <div className='flex items-center justify-between gap-2'>
+                          <span className='font-semibold'>[{m.sender_name}] </span>
+                          {isFocused && (
+                            <Badge className='bg-[var(--brand-clay)] px-1.5 py-0 text-[10px] text-white'>
+                              当前定位
+                            </Badge>
+                          )}
+                        </div>
+                        <span>{renderTextWithQueryHighlight(m.content, activeHighlightRegex)}</span>
                       </div>
                     )
                   }
                   if (isCustomer) {
                     return (
-                      <div key={m.id} className='flex justify-end'>
-                        <div className='max-w-[82%] rounded-2xl bg-[#eae6dc] px-4 py-2.5 text-[13.5px] leading-relaxed text-[#191815] dark:bg-[#2c2a25] dark:text-[#f2efe9]'>
-                          <div className='whitespace-pre-wrap'>{m.content}</div>
+                      <div
+                        key={m.id}
+                        data-message-id={m.id}
+                        ref={(el) => setMessageRowRef(m.id, el)}
+                        className='flex justify-end'
+                      >
+                        <div
+                          className={`max-w-[82%] rounded-2xl bg-[#eae6dc] px-4 py-2.5 text-[13.5px] leading-relaxed text-[#191815] transition-all dark:bg-[#2c2a25] dark:text-[#f2efe9] ${
+                            isFocused
+                              ? 'ring-2 ring-[var(--brand-clay)] ring-offset-2 ring-offset-background'
+                              : ''
+                          }`}
+                        >
+                          {isFocused && (
+                            <div className='mb-1 flex justify-end'>
+                              <Badge className='bg-[var(--brand-clay)] px-1.5 py-0 text-[10px] text-white'>
+                                当前定位
+                              </Badge>
+                            </div>
+                          )}
+                          <div className='whitespace-pre-wrap'>
+                            {renderTextWithQueryHighlight(m.content, activeHighlightRegex)}
+                          </div>
                         </div>
                       </div>
                     )
                   }
                   return (
-                    <div key={m.id} className='flex items-start gap-2.5'>
+                    <div
+                      key={m.id}
+                      data-message-id={m.id}
+                      ref={(el) => setMessageRowRef(m.id, el)}
+                      className='flex items-start gap-2.5'
+                    >
                       <div className='mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-border bg-[var(--brand-clay-soft)] text-[var(--brand-clay)]'>
                         <Bot className='h-3.5 w-3.5' />
                       </div>
                       <div className='min-w-0 flex-1 space-y-2'>
                         <div className='flex items-center gap-2 text-[11px] font-medium text-muted-foreground'>
                           <span>{m.sender_name}</span>
+                          {isFocused && (
+                            <Badge className='bg-[var(--brand-clay)] px-1.5 py-0 text-[10px] text-white'>
+                              当前定位
+                            </Badge>
+                          )}
                           {m.status === 'stopped' && (
                             <Badge
                               variant='outline'
@@ -1262,8 +1728,17 @@ export function ChatDesk() {
                         {m.tool_calls && m.tool_calls.length > 0 && (
                           <CollapsibleToolStepper tools={m.tool_calls} />
                         )}
-                        <div className='rounded-2xl border border-border/75 bg-background/70 px-4 py-3'>
-                          <FormattedChatContent content={m.content} />
+                        <div
+                          className={`rounded-2xl border px-4 py-3 transition-all ${
+                            isFocused
+                              ? 'border-[var(--brand-clay)] bg-[var(--brand-clay-soft)]/25 ring-2 ring-[var(--brand-clay)]/75'
+                              : 'border-border/75 bg-background/70'
+                          }`}
+                        >
+                          <FormattedChatContent
+                            content={m.content}
+                            highlightRegex={activeHighlightRegex}
+                          />
                         </div>
                       </div>
                     </div>

@@ -26,6 +26,7 @@ from app.agents.stream_manager import (
 )
 from app.api.deps import CurrentActor, get_current_actor, get_tenant_db, write_audit_log
 from app.models.agent import ChatMessage, ChatSession
+from app.rag.es_service import es_service
 
 router = APIRouter(prefix="/chat", tags=["智能商务对话工作台"])
 
@@ -109,6 +110,82 @@ async def list_sessions(
             }
         )
     return results
+
+
+@router.get("/messages/search")
+async def search_chat_messages_endpoint(
+    q: str = "",
+    limit: int = 30,
+    actor: CurrentActor = Depends(get_current_actor),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """基于 Elasticsearch 的多租户历史聊天全文高亮检索（ES 离线时自动回退至 PG18 RLS ILIKE 查询）."""
+    clean_q = (q or "").strip()
+    if not clean_q:
+        es_ok = await es_service.ping()
+        await db.commit()
+        return {
+            "query": q,
+            "engine": "elasticsearch" if es_ok else "postgres_fallback",
+            "took_ms": 0,
+            "total": 0,
+            "hits": [],
+            "sender_buckets": [],
+        }
+
+    es_res = await es_service.search_chat_messages(
+        clean_q,
+        tenant_id=actor.tenant_id,
+        is_internal=actor.is_internal,
+        limit=limit,
+    )
+    if es_res.get("online"):
+        await db.commit()
+        return {
+            "query": clean_q,
+            "engine": "elasticsearch",
+            "took_ms": es_res["took_ms"],
+            "total": es_res["total"],
+            "hits": es_res["hits"],
+            "sender_buckets": es_res["sender_buckets"],
+        }
+
+    # ES 离线时优雅降级为受 PG18 RLS 保护的数据库查询
+    rows = (
+        await db.execute(
+            select(ChatMessage, ChatSession.title)
+            .join(ChatSession, ChatSession.id == ChatMessage.session_id)
+            .where(ChatMessage.content.ilike(f"%{clean_q}%"))
+            .order_by(desc(ChatMessage.created_at))
+            .limit(max(1, min(50, int(limit))))
+        )
+    ).all()
+    await db.commit()
+    hits = [
+        {
+            "message_id": str(msg.id),
+            "session_id": str(msg.session_id),
+            "tenant_id": str(msg.tenant_id),
+            "session_title": sess_title or "",
+            "sender_type": msg.sender_type,
+            "sender_name": msg.sender_name,
+            "status": getattr(msg, "status", "completed"),
+            "score": 1.0,
+            "highlight": (msg.content or "")[:160],
+            "highlights": [(msg.content or "")[:160]],
+            "content": msg.content,
+            "created_at": msg.created_at.isoformat() if msg.created_at else "",
+        }
+        for msg, sess_title in rows
+    ]
+    return {
+        "query": clean_q,
+        "engine": "postgres_fallback",
+        "took_ms": 0,
+        "total": len(hits),
+        "hits": hits,
+        "sender_buckets": [],
+    }
 
 
 @router.post("/sessions")
@@ -197,18 +274,31 @@ async def send_session_message(
             raise HTTPException(status_code=403, detail="仅内部商务或超管可执行人工回复")
         await stop_session_run(session_id, actor.name)
         sess.mode = "human_takeover"
-        db.add(
-            ChatMessage(
-                tenant_id=sess.tenant_id,
-                session_id=sess.id,
-                sender_type="human_bd",
-                sender_name=f"{actor.name} (人工接管)",
-                content=payload.content,
-                status="completed",
-            )
+        bd_msg = ChatMessage(
+            tenant_id=sess.tenant_id,
+            session_id=sess.id,
+            sender_type="human_bd",
+            sender_name=f"{actor.name} (人工接管)",
+            content=payload.content,
+            status="completed",
         )
+        db.add(bd_msg)
         await write_audit_log(db, actor, "HUMAN_BD_REPLY", "chat_session", str(sess.id), {"content": payload.content[:100]})
         await db.commit()
+        try:
+            await es_service.index_chat_message(
+                message_id=bd_msg.id,
+                session_id=sess.id,
+                tenant_id=sess.tenant_id,
+                session_title=sess.title,
+                sender_type=bd_msg.sender_type,
+                sender_name=bd_msg.sender_name,
+                content=bd_msg.content,
+                status="completed",
+                created_at=bd_msg.created_at,
+            )
+        except Exception:
+            pass
         await emit_dispatch_log(
             trace_id=f"tr_bd_{uuid.uuid4().hex[:8]}",
             tenant_id=sess.tenant_id,
@@ -255,18 +345,32 @@ async def stream_session_message(
         sess.mode = "human_takeover"
         sess_tenant = sess.tenant_id
         sess_uuid = sess.id
-        db.add(
-            ChatMessage(
-                tenant_id=sess_tenant,
-                session_id=sess_uuid,
-                sender_type="human_bd",
-                sender_name=f"{actor.name} (人工接管)",
-                content=payload.content,
-                status="completed",
-            )
+        sess_title = sess.title
+        bd_msg = ChatMessage(
+            tenant_id=sess_tenant,
+            session_id=sess_uuid,
+            sender_type="human_bd",
+            sender_name=f"{actor.name} (人工接管)",
+            content=payload.content,
+            status="completed",
         )
+        db.add(bd_msg)
         await write_audit_log(db, actor, "HUMAN_BD_REPLY", "chat_session", str(sess_uuid), {"content": payload.content[:100]})
         await db.commit()
+        try:
+            await es_service.index_chat_message(
+                message_id=bd_msg.id,
+                session_id=sess_uuid,
+                tenant_id=sess_tenant,
+                session_title=sess_title,
+                sender_type=bd_msg.sender_type,
+                sender_name=bd_msg.sender_name,
+                content=bd_msg.content,
+                status="completed",
+                created_at=bd_msg.created_at,
+            )
+        except Exception:
+            pass
         await emit_dispatch_log(
             trace_id=f"tr_bd_{uuid.uuid4().hex[:8]}",
             tenant_id=sess_tenant,
@@ -521,17 +625,30 @@ async def toggle_session_mode(
     sess.mode = payload.mode
     if payload.mode == "agent_auto":
         sess.pending_interrupt = None
-    db.add(
-        ChatMessage(
-            tenant_id=sess.tenant_id,
-            session_id=sess.id,
-            sender_type="system",
-            sender_name="调度中枢",
-            content="已切换为【真人商务接管】模式，AI 自动回复已暂停。"
-            if payload.mode == "human_takeover"
-            else "已交还【商务对话 Agent】自动托管。",
-            status="completed",
-        )
+    sys_msg = ChatMessage(
+        tenant_id=sess.tenant_id,
+        session_id=sess.id,
+        sender_type="system",
+        sender_name="调度中枢",
+        content="已切换为【真人商务接管】模式，AI 自动回复已暂停。"
+        if payload.mode == "human_takeover"
+        else "已交还【商务对话 Agent】自动托管。",
+        status="completed",
     )
+    db.add(sys_msg)
     await db.commit()
+    try:
+        await es_service.index_chat_message(
+            message_id=sys_msg.id,
+            session_id=sess.id,
+            tenant_id=sess.tenant_id,
+            session_title=sess.title,
+            sender_type=sys_msg.sender_type,
+            sender_name=sys_msg.sender_name,
+            content=sys_msg.content,
+            status="completed",
+            created_at=sys_msg.created_at,
+        )
+    except Exception:
+        pass
     return {"mode": sess.mode}

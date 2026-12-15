@@ -18,6 +18,7 @@ from app.core.langfuse_tracing import langfuse_trace_context, make_langfuse_trac
 from app.core.redis_client import get_async_redis
 from app.models.agent import ChatMessage, ChatSession
 from app.models.crm import LeadCustomer
+from app.rag.es_service import es_service
 
 logger = logging.getLogger(__name__)
 
@@ -332,26 +333,43 @@ async def _run_sales_turn_task(
         else:
             saved_content = "*(本次生成已在思考或工具调用阶段手动中止)*"
 
+        stopped_msg: ChatMessage | None = None
+        stopped_sess_title = sess_snapshot["title"]
         async with AsyncSessionLocal() as db:
             sess = (await db.execute(select(ChatSession).where(ChatSession.id == sess_id))).scalar_one_or_none()
             if sess is not None:
+                stopped_sess_title = sess.title
                 sess.mode = "agent_auto"
                 sess.pending_interrupt = None
                 sess.extracted_profile = latest_profile
                 sess.intent_level = latest_intent
-                db.add(
-                    ChatMessage(
-                        tenant_id=sess.tenant_id,
-                        session_id=sess.id,
-                        sender_type="agent",
-                        sender_name="商务对话Agent",
-                        content=saved_content,
-                        tool_calls=completed_tools or None,
-                        citations=latest_citations or None,
-                        status="stopped",
-                    )
+                stopped_msg = ChatMessage(
+                    tenant_id=sess.tenant_id,
+                    session_id=sess.id,
+                    sender_type="agent",
+                    sender_name="商务对话Agent",
+                    content=saved_content,
+                    tool_calls=completed_tools or None,
+                    citations=latest_citations or None,
+                    status="stopped",
                 )
+                db.add(stopped_msg)
                 await db.commit()
+        if stopped_msg is not None:
+            try:
+                await es_service.index_chat_message(
+                    message_id=stopped_msg.id,
+                    session_id=sess_id,
+                    tenant_id=tenant_uuid,
+                    session_title=stopped_sess_title,
+                    sender_type=stopped_msg.sender_type,
+                    sender_name=stopped_msg.sender_name,
+                    content=stopped_msg.content,
+                    status="stopped",
+                    created_at=stopped_msg.created_at,
+                )
+            except Exception:
+                pass
 
         try:
             await emit_dispatch_log(
@@ -388,25 +406,39 @@ async def _run_sales_turn_task(
     except Exception as exc:
         logger.exception("Background sales stream run %s failed: %s", run_id, exc)
         err_msg = str(exc) or type(exc).__name__
+        err_row: ChatMessage | None = None
+        err_sess_title = sess_snapshot["title"]
         try:
             async with AsyncSessionLocal() as db:
                 sess = (await db.execute(select(ChatSession).where(ChatSession.id == sess_id))).scalar_one_or_none()
                 if sess is not None:
+                    err_sess_title = sess.title
                     sess.mode = "agent_auto"
                     sess.pending_interrupt = None
-                    db.add(
-                        ChatMessage(
-                            tenant_id=sess.tenant_id,
-                            session_id=sess.id,
-                            sender_type="agent",
-                            sender_name="商务对话Agent",
-                            content=f"*(本轮生成异常中断：{err_msg})*",
-                            tool_calls=completed_tools or None,
-                            citations=latest_citations or None,
-                            status="error",
-                        )
+                    err_row = ChatMessage(
+                        tenant_id=sess.tenant_id,
+                        session_id=sess.id,
+                        sender_type="agent",
+                        sender_name="商务对话Agent",
+                        content=f"*(本轮生成异常中断：{err_msg})*",
+                        tool_calls=completed_tools or None,
+                        citations=latest_citations or None,
+                        status="error",
                     )
+                    db.add(err_row)
                     await db.commit()
+            if err_row is not None:
+                await es_service.index_chat_message(
+                    message_id=err_row.id,
+                    session_id=sess_id,
+                    tenant_id=tenant_uuid,
+                    session_title=err_sess_title,
+                    sender_type=err_row.sender_type,
+                    sender_name=err_row.sender_name,
+                    content=err_row.content,
+                    status="error",
+                    created_at=err_row.created_at,
+                )
         except Exception:
             pass
         await _update_run_status(run_id, "error")
@@ -545,26 +577,43 @@ async def _run_hitl_resume_task(
         else:
             saved_content = "*(主管审批恢复回复已在生成阶段手动中止)*"
 
+        stopped_msg: ChatMessage | None = None
+        stopped_sess_title = sess_snapshot.get("title", "")
         async with AsyncSessionLocal() as db:
             sess = (await db.execute(select(ChatSession).where(ChatSession.id == sess_id))).scalar_one_or_none()
             if sess is not None:
+                stopped_sess_title = sess.title
                 sess.mode = "agent_auto"
                 sess.pending_interrupt = None
                 sess.extracted_profile = latest_profile
                 sess.intent_level = latest_intent
-                db.add(
-                    ChatMessage(
-                        tenant_id=sess.tenant_id,
-                        session_id=sess.id,
-                        sender_type="agent",
-                        sender_name="商务对话Agent",
-                        content=saved_content,
-                        tool_calls=completed_tools or None,
-                        citations=latest_citations or None,
-                        status="stopped",
-                    )
+                stopped_msg = ChatMessage(
+                    tenant_id=sess.tenant_id,
+                    session_id=sess.id,
+                    sender_type="agent",
+                    sender_name="商务对话Agent",
+                    content=saved_content,
+                    tool_calls=completed_tools or None,
+                    citations=latest_citations or None,
+                    status="stopped",
                 )
+                db.add(stopped_msg)
                 await db.commit()
+        if stopped_msg is not None:
+            try:
+                await es_service.index_chat_message(
+                    message_id=stopped_msg.id,
+                    session_id=sess_id,
+                    tenant_id=tenant_uuid,
+                    session_title=stopped_sess_title,
+                    sender_type=stopped_msg.sender_type,
+                    sender_name=stopped_msg.sender_name,
+                    content=stopped_msg.content,
+                    status="stopped",
+                    created_at=stopped_msg.created_at,
+                )
+            except Exception:
+                pass
 
         try:
             await emit_dispatch_log(
@@ -601,25 +650,39 @@ async def _run_hitl_resume_task(
     except Exception as exc:
         logger.exception("Background HITL resume stream run %s failed: %s", run_id, exc)
         err_msg = str(exc) or type(exc).__name__
+        err_row: ChatMessage | None = None
+        err_sess_title = sess_snapshot.get("title", "")
         try:
             async with AsyncSessionLocal() as db:
                 sess = (await db.execute(select(ChatSession).where(ChatSession.id == sess_id))).scalar_one_or_none()
                 if sess is not None:
+                    err_sess_title = sess.title
                     sess.mode = "agent_auto"
                     sess.pending_interrupt = None
-                    db.add(
-                        ChatMessage(
-                            tenant_id=sess.tenant_id,
-                            session_id=sess.id,
-                            sender_type="agent",
-                            sender_name="商务对话Agent",
-                            content=f"*(审批恢复生成异常中断：{err_msg})*",
-                            tool_calls=completed_tools or None,
-                            citations=latest_citations or None,
-                            status="error",
-                        )
+                    err_row = ChatMessage(
+                        tenant_id=sess.tenant_id,
+                        session_id=sess.id,
+                        sender_type="agent",
+                        sender_name="商务对话Agent",
+                        content=f"*(审批恢复生成异常中断：{err_msg})*",
+                        tool_calls=completed_tools or None,
+                        citations=latest_citations or None,
+                        status="error",
                     )
+                    db.add(err_row)
                     await db.commit()
+            if err_row is not None:
+                await es_service.index_chat_message(
+                    message_id=err_row.id,
+                    session_id=sess_id,
+                    tenant_id=tenant_uuid,
+                    session_title=err_sess_title,
+                    sender_type=err_row.sender_type,
+                    sender_name=err_row.sender_name,
+                    content=err_row.content,
+                    status="error",
+                    created_at=err_row.created_at,
+                )
         except Exception:
             pass
         await _update_run_status(run_id, "error")
@@ -647,6 +710,8 @@ async def start_customer_turn_run(
     kind = "regenerate" if is_regenerate else "customer_turn"
 
     try:
+        removed_es_ids: list[str] = []
+        created_cust_msg: ChatMessage | None = None
         async with AsyncSessionLocal() as db:
             sess = (await db.execute(select(ChatSession).where(ChatSession.id == session_id))).scalar_one()
             resolved_content = (user_content or "").strip()
@@ -665,25 +730,29 @@ async def start_customer_turn_run(
                 if not resolved_content and last_cust is not None:
                     resolved_content = last_cust.content
                 if last_cust is not None:
-                    await db.execute(
-                        delete(ChatMessage).where(
-                            ChatMessage.session_id == session_id,
-                            ChatMessage.created_at >= last_cust.created_at,
-                            ChatMessage.sender_type == "agent",
-                            ChatMessage.status.in_(("stopped", "error")),
+                    stale_rows = (
+                        await db.execute(
+                            select(ChatMessage.id).where(
+                                ChatMessage.session_id == session_id,
+                                ChatMessage.created_at >= last_cust.created_at,
+                                ChatMessage.sender_type == "agent",
+                                ChatMessage.status.in_(("stopped", "error")),
+                            )
                         )
-                    )
+                    ).scalars().all()
+                    removed_es_ids = [str(mid) for mid in stale_rows]
+                    if stale_rows:
+                        await db.execute(delete(ChatMessage).where(ChatMessage.id.in_(stale_rows)))
             else:
-                db.add(
-                    ChatMessage(
-                        tenant_id=sess.tenant_id,
-                        session_id=sess.id,
-                        sender_type="customer",
-                        sender_name=sess.title.split("-")[0].strip() or "甲方代表",
-                        content=resolved_content or user_content,
-                        status="completed",
-                    )
+                created_cust_msg = ChatMessage(
+                    tenant_id=sess.tenant_id,
+                    session_id=sess.id,
+                    sender_type="customer",
+                    sender_name=sess.title.split("-")[0].strip() or "甲方代表",
+                    content=resolved_content or user_content,
+                    status="completed",
                 )
+                db.add(created_cust_msg)
 
             lead_memory = ""
             if sess.lead_id:
@@ -703,6 +772,27 @@ async def start_customer_turn_run(
                 "intent_level": sess.intent_level or "B",
             }
             await db.commit()
+
+        if removed_es_ids:
+            try:
+                await es_service.delete_chat_messages_by_ids(removed_es_ids)
+            except Exception:
+                pass
+        if created_cust_msg is not None:
+            try:
+                await es_service.index_chat_message(
+                    message_id=created_cust_msg.id,
+                    session_id=sess_snapshot["id"],
+                    tenant_id=sess_snapshot["tenant_id"],
+                    session_title=sess_snapshot["title"],
+                    sender_type=created_cust_msg.sender_type,
+                    sender_name=created_cust_msg.sender_name,
+                    content=created_cust_msg.content,
+                    status="completed",
+                    created_at=created_cust_msg.created_at,
+                )
+            except Exception:
+                pass
 
         now_iso = _now_iso()
         meta = {
@@ -750,6 +840,7 @@ async def start_hitl_resume_run(
                 "id": sess.id,
                 "tenant_id": str(sess.tenant_id),
                 "thread_id": sess.thread_id,
+                "title": sess.title,
                 "lead_id": str(sess.lead_id) if sess.lead_id else None,
                 "extracted_profile": dict(sess.extracted_profile or {}),
                 "rag_citations": list(sess.rag_citations or []),

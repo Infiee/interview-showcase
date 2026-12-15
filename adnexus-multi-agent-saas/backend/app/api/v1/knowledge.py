@@ -19,6 +19,7 @@ from app.core.langfuse_tracing import emit_child_observation, langfuse_trace_con
 from app.core.llm_gateway import stream_with_failover
 from app.core.runtime_config import get_runtime_settings
 from app.models.agent import KnowledgeDocument
+from app.rag.es_service import es_service
 from app.rag.milvus_service import chunk_text, milvus_rag
 
 router = APIRouter(prefix="/knowledge", tags=["知识库与混合 RAG 中心"])
@@ -42,7 +43,7 @@ class KnowledgeDocPayload(BaseModel):
 
 class RetrieveRequest(BaseModel):
     query: str
-    mode: str = "hybrid_rerank"  # hybrid_rerank | hybrid_rrf | dense_only | bm25_only
+    mode: str = "hybrid_rerank"  # hybrid_rerank | hybrid_rrf | dense_only | bm25_only | es_bm25 | es_milvus_hybrid_rerank
     top_k: int = 5
     category: str | None = None
 
@@ -112,6 +113,7 @@ async def get_knowledge_overview(
     docs = (await db.execute(stmt)).scalars().all()
 
     milvus_info = milvus_rag.get_collection_overview()
+    es_info = await es_service.get_overview()
     categories = sorted({d.category for d in docs if d.category})
     total_chunks = sum(d.chunk_count for d in docs)
 
@@ -120,6 +122,11 @@ async def get_knowledge_overview(
         "actor_role": actor.role,
         "pipeline_info": {
             **milvus_info,
+            "es_online": es_info["online"],
+            "es_cluster_status": es_info["cluster_status"],
+            "es_version": es_info["version"],
+            "es_index_name": es_info["knowledge_index"],
+            "es_doc_count": es_info["knowledge_doc_count"],
             "embedding_model": cfg.get("embedding_model", "BAAI/bge-m3"),
             "rerank_model": cfg.get("rerank_model", "BAAI/bge-reranker-v2-m3"),
             "llm_primary_model": cfg.get("llm_primary_model", "deepseek-chat"),
@@ -258,16 +265,30 @@ async def create_knowledge_document(
         visibility=doc.visibility,
         chunk_size=doc.chunk_size,
         chunk_overlap=doc.chunk_overlap,
+        flush=True,
     )
     doc.chunk_count = chunks
     doc.milvus_synced = True
+    es_synced = 0
+    try:
+        es_synced = await es_service.upsert_knowledge_document(
+            doc_id=str(doc.id),
+            title=doc.title,
+            category=doc.category,
+            content=doc.content,
+            visibility=doc.visibility,
+            chunk_size=doc.chunk_size,
+            chunk_overlap=doc.chunk_overlap,
+        )
+    except Exception:
+        pass
     await write_audit_log(
         db,
         actor,
         "ADD_KNOWLEDGE_DOC",
         "knowledge_document",
         str(doc.id),
-        {"title": doc.title, "visibility": visibility, "chunks": chunks},
+        {"title": doc.title, "visibility": visibility, "chunks": chunks, "es_synced": es_synced},
     )
     await db.commit()
     return {
@@ -275,6 +296,7 @@ async def create_knowledge_document(
         "chunk_count": chunks,
         "embed_source": embed_source,
         "visibility": doc.visibility,
+        "es_synced": es_synced > 0,
     }
 
 
@@ -310,19 +332,33 @@ async def update_knowledge_document(
         visibility=doc.visibility,
         chunk_size=doc.chunk_size,
         chunk_overlap=doc.chunk_overlap,
+        flush=True,
     )
     doc.chunk_count = chunks
     doc.milvus_synced = True
+    es_synced = 0
+    try:
+        es_synced = await es_service.upsert_knowledge_document(
+            doc_id=str(doc.id),
+            title=doc.title,
+            category=doc.category,
+            content=doc.content,
+            visibility=doc.visibility,
+            chunk_size=doc.chunk_size,
+            chunk_overlap=doc.chunk_overlap,
+        )
+    except Exception:
+        pass
     await write_audit_log(
         db,
         actor,
         "UPDATE_KNOWLEDGE_DOC",
         "knowledge_document",
         str(doc.id),
-        {"title": doc.title, "visibility": doc.visibility, "chunks": chunks},
+        {"title": doc.title, "visibility": doc.visibility, "chunks": chunks, "es_synced": es_synced},
     )
     await db.commit()
-    return {"id": str(doc.id), "chunk_count": chunks, "embed_source": embed_source}
+    return {"id": str(doc.id), "chunk_count": chunks, "embed_source": embed_source, "es_synced": es_synced > 0}
 
 
 @router.delete("/documents/{doc_id}")
@@ -340,10 +376,15 @@ async def delete_knowledge_document(
 
     title = doc.title
     milvus_rag.delete_document(str(doc.id))
+    es_deleted = False
+    try:
+        es_deleted = await es_service.delete_knowledge_document(str(doc.id))
+    except Exception:
+        pass
     await db.delete(doc)
     await write_audit_log(db, actor, "DELETE_KNOWLEDGE_DOC", "knowledge_document", str(doc_id), {"title": title})
     await db.commit()
-    return {"deleted": True, "id": str(doc_id)}
+    return {"deleted": True, "id": str(doc_id), "es_deleted": es_deleted}
 
 
 @router.post("/documents/{doc_id}/resync")
@@ -369,19 +410,33 @@ async def resync_knowledge_document(
         visibility=doc.visibility,
         chunk_size=doc.chunk_size,
         chunk_overlap=doc.chunk_overlap,
+        flush=True,
     )
     doc.chunk_count = chunks
     doc.milvus_synced = True
+    es_synced = 0
+    try:
+        es_synced = await es_service.upsert_knowledge_document(
+            doc_id=str(doc.id),
+            title=doc.title,
+            category=doc.category,
+            content=doc.content,
+            visibility=doc.visibility,
+            chunk_size=doc.chunk_size,
+            chunk_overlap=doc.chunk_overlap,
+        )
+    except Exception:
+        pass
     await write_audit_log(
         db,
         actor,
         "RESYNC_KNOWLEDGE_DOC",
         "knowledge_document",
         str(doc.id),
-        {"title": doc.title, "chunks": chunks, "embed_source": embed_source},
+        {"title": doc.title, "chunks": chunks, "embed_source": embed_source, "es_synced": es_synced},
     )
     await db.commit()
-    return {"id": str(doc.id), "chunk_count": chunks, "embed_source": embed_source}
+    return {"id": str(doc.id), "chunk_count": chunks, "embed_source": embed_source, "es_synced": es_synced > 0}
 
 
 @router.post("/rebuild-index")
@@ -394,9 +449,14 @@ async def rebuild_knowledge_index(
 
     cfg = await get_runtime_settings(db)
     milvus_rag.reset_collection()
+    try:
+        await es_service.reset_knowledge_index()
+    except Exception:
+        pass
     docs = (await db.execute(select(KnowledgeDocument))).scalars().all()
     embed_source = "none"
     total_chunks = 0
+    es_total_chunks = 0
     for d in docs:
         cnt, embed_source = await milvus_rag.upsert_document(
             doc_id=str(d.id),
@@ -412,6 +472,19 @@ async def rebuild_knowledge_index(
         d.chunk_count = cnt
         d.milvus_synced = True
         total_chunks += cnt
+        try:
+            es_total_chunks += await es_service.upsert_knowledge_document(
+                doc_id=str(d.id),
+                title=d.title,
+                category=d.category,
+                content=d.content,
+                visibility=d.visibility,
+                chunk_size=d.chunk_size,
+                chunk_overlap=d.chunk_overlap,
+                refresh=True,
+            )
+        except Exception:
+            pass
     if docs:
         milvus_rag.flush_collection()
 
@@ -421,10 +494,20 @@ async def rebuild_knowledge_index(
         "REBUILD_MILVUS_INDEX",
         "knowledge",
         "all",
-        {"rebuilt_docs": len(docs), "total_chunks": total_chunks, "embed_source": embed_source},
+        {
+            "rebuilt_docs": len(docs),
+            "total_chunks": total_chunks,
+            "es_total_chunks": es_total_chunks,
+            "embed_source": embed_source,
+        },
     )
     await db.commit()
-    return {"rebuilt_docs": len(docs), "total_chunks": total_chunks, "embed_source": embed_source}
+    return {
+        "rebuilt_docs": len(docs),
+        "total_chunks": total_chunks,
+        "es_total_chunks": es_total_chunks,
+        "embed_source": embed_source,
+    }
 
 
 @router.post("/retrieve")

@@ -33,6 +33,7 @@ from app.core.llm_gateway import stream_with_failover
 from app.core.runtime_config import get_runtime_settings
 from app.models.agent import ChatMessage, ChatSession
 from app.models.crm import FollowUpSOP, LeadCustomer
+from app.rag.es_service import es_service
 
 logger = logging.getLogger(__name__)
 
@@ -772,6 +773,20 @@ async def _persist_graph_outcome(
             )
             db.add(sys_msg)
             await db.commit()
+            try:
+                await es_service.index_chat_message(
+                    message_id=sys_msg.id,
+                    session_id=sess.id,
+                    tenant_id=sess.tenant_id,
+                    session_title=sess.title,
+                    sender_type=sys_msg.sender_type,
+                    sender_name=sys_msg.sender_name,
+                    content=sys_msg.content,
+                    status=getattr(sys_msg, "status", "completed"),
+                    created_at=sys_msg.created_at,
+                )
+            except Exception:
+                pass
 
             await emit_dispatch_log(
                 trace_id=result_state.get("trace_id", uuid.uuid4().hex[:12]),
@@ -808,19 +823,34 @@ async def _persist_graph_outcome(
                     reply_text = str(msg.content)
                     break
 
+        agent_msg: ChatMessage | None = None
         if reply_text:
-            db.add(
-                ChatMessage(
-                    tenant_id=sess.tenant_id,
-                    session_id=sess.id,
-                    sender_type="agent",
-                    sender_name="商务对话Agent",
-                    content=reply_text,
-                    tool_calls=result_state.get("tool_trace"),
-                    citations=result_state.get("rag_citations"),
-                )
+            agent_msg = ChatMessage(
+                tenant_id=sess.tenant_id,
+                session_id=sess.id,
+                sender_type="agent",
+                sender_name="商务对话Agent",
+                content=reply_text,
+                tool_calls=result_state.get("tool_trace"),
+                citations=result_state.get("rag_citations"),
             )
+            db.add(agent_msg)
         await db.commit()
+        if agent_msg is not None:
+            try:
+                await es_service.index_chat_message(
+                    message_id=agent_msg.id,
+                    session_id=sess.id,
+                    tenant_id=sess.tenant_id,
+                    session_title=sess.title,
+                    sender_type=agent_msg.sender_type,
+                    sender_name=agent_msg.sender_name,
+                    content=agent_msg.content,
+                    status=getattr(agent_msg, "status", "completed"),
+                    created_at=agent_msg.created_at,
+                )
+            except Exception:
+                pass
         return {
             "mode": sess.mode,
             "pending_interrupt": None,
@@ -831,21 +861,34 @@ async def _persist_graph_outcome(
 async def process_customer_turn(session: ChatSession, user_content: str) -> dict[str, Any]:
     """执行一轮客户对话：写入消息 -> 调用 LangGraph StateGraph -> 持久化结果与中断状态."""
     async with AsyncSessionLocal() as db:
-        db.add(
-            ChatMessage(
-                tenant_id=session.tenant_id,
-                session_id=session.id,
-                sender_type="customer",
-                sender_name=session.title.split("-")[0].strip() or "甲方代表",
-                content=user_content,
-            )
+        cust_msg = ChatMessage(
+            tenant_id=session.tenant_id,
+            session_id=session.id,
+            sender_type="customer",
+            sender_name=session.title.split("-")[0].strip() or "甲方代表",
+            content=user_content,
         )
+        db.add(cust_msg)
         lead_memory = ""
         if session.lead_id:
             lead = (await db.execute(select(LeadCustomer).where(LeadCustomer.id == session.lead_id))).scalar_one_or_none()
             if lead:
                 lead_memory = lead.long_term_memory
         await db.commit()
+    try:
+        await es_service.index_chat_message(
+            message_id=cust_msg.id,
+            session_id=session.id,
+            tenant_id=session.tenant_id,
+            session_title=session.title,
+            sender_type=cust_msg.sender_type,
+            sender_name=cust_msg.sender_name,
+            content=cust_msg.content,
+            status=getattr(cust_msg, "status", "completed"),
+            created_at=cust_msg.created_at,
+        )
+    except Exception:
+        pass
 
     # 若当前处于真人接管模式，只入库消息，不让 AI 抢答
     if session.mode == "human_takeover":

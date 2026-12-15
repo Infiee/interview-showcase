@@ -55,6 +55,7 @@ import { ChunkInspectorDrawer } from './chunk-drawer'
 import { DocEditorDialog } from './doc-editor-dialog'
 import {
   MODE_OPTIONS,
+  parseMarkSegments,
   splitHighlightedSegments,
   type CompareResponse,
   type DiagnosticHit,
@@ -497,16 +498,31 @@ function KnowledgeRagWorkspace({
           <Card>
             <CardHeader className='pb-2'>
               <CardDescription className='flex items-center justify-between text-xs'>
-                <span>Milvus 3.0 混合双索引</span>
+                <span>Milvus 3.0 ⊕ ES 8.17 双索引</span>
                 <Database className='h-3.5 w-3.5 text-[var(--brand-clay)]' />
               </CardDescription>
               <CardTitle className='font-num text-[15.5px] font-semibold leading-snug'>
-                {pipeline?.embedding_dim ?? 1024}d HNSW + 中文 BM25
+                {pipeline?.embedding_dim ?? 1024}d HNSW + ES 倒排
               </CardTitle>
             </CardHeader>
-            <CardContent className='font-num text-[11px] text-muted-foreground'>
-              Collection: {pipeline?.collection_name ?? 'ad_knowledge_base'} ·{' '}
-              {pipeline?.milvus_row_count ?? 0} 向量实体
+            <CardContent className='space-y-1 font-num text-[11px] text-muted-foreground'>
+              <div>
+                Milvus: {pipeline?.milvus_row_count ?? 0} 实体 ·{' '}
+                {pipeline?.collection_name ?? 'ad_knowledge_base'}
+              </div>
+              <div className='flex items-center gap-1.5'>
+                <span
+                  className={cn(
+                    'h-1.5 w-1.5 rounded-full',
+                    pipeline?.es_online ? 'bg-[var(--brand-sage)]' : 'bg-amber-500'
+                  )}
+                />
+                <span>
+                  {pipeline?.es_online
+                    ? `ES ${pipeline.es_version ?? '8.17'} 在线 · ${pipeline.es_doc_count ?? 0} 切片 (Title^3)`
+                    : 'ES 离线（自动降级 Milvus BM25）'}
+                </span>
+              </div>
             </CardContent>
           </Card>
 
@@ -577,7 +593,7 @@ function KnowledgeRagWorkspace({
             </TabsTrigger>
             <TabsTrigger value='ablation'>
               <GitCompare className='me-1.5 h-3.5 w-3.5' />
-              四路检索消融对比
+              多引擎检索消融对比 (6 路)
             </TabsTrigger>
             <TabsTrigger value='corpus'>
               <BookOpenText className='me-1.5 h-3.5 w-3.5' />
@@ -719,12 +735,14 @@ function KnowledgeRagWorkspace({
                             : MODE_OPTIONS.find((m) => m.value === retrievalResult.mode)?.short}
                         </Badge>
                         <span className='font-num text-[11px] text-muted-foreground'>
-                          双路召回 {retrievalResult.recall_count} 条
+                          召回 {retrievalResult.recall_count} 条
                           {retrievalResult.dense_recall_count != null &&
-                          retrievalResult.bm25_recall_count != null
-                            ? ` (Dense ${retrievalResult.dense_recall_count} + BM25 ${retrievalResult.bm25_recall_count})`
+                          (retrievalResult.bm25_recall_count != null ||
+                            retrievalResult.es_recall_count != null)
+                            ? ` (Dense ${retrievalResult.dense_recall_count} / ES ${retrievalResult.es_recall_count ?? 0} / BM25 ${retrievalResult.bm25_recall_count ?? 0})`
                             : ''}{' '}
                           → 输出 Top {retrievalResult.hits.length}
+                          {retrievalResult.es_fallback ? ' · 已优雅降级 Milvus' : ''}
                         </span>
                       </div>
                       <span className='font-num font-semibold text-foreground'>
@@ -764,7 +782,7 @@ function KnowledgeRagWorkspace({
                       </span>
                       <span className='flex items-center gap-1.5'>
                         <span className='h-2 w-2 rounded-full bg-[var(--brand-sage)]' />
-                        Milvus 召回 {timings.recall_ms}ms
+                        多引擎召回 {timings.recall_ms}ms
                       </span>
                       <span className='flex items-center gap-1.5'>
                         <span className='h-2 w-2 rounded-full bg-[var(--brand-clay)]' />
@@ -777,6 +795,25 @@ function KnowledgeRagWorkspace({
                         </span>
                       )}
                     </div>
+
+                    {(retrievalResult.category_buckets ?? []).length > 0 && (
+                      <div className='flex flex-wrap items-center gap-1.5 pt-1 text-[11px]'>
+                        <span className='text-muted-foreground'>ES Terms 分面聚合:</span>
+                        {(retrievalResult.category_buckets ?? []).map((b) => (
+                          <button
+                            key={b.category}
+                            type='button'
+                            onClick={() => {
+                              setCategoryFilter(b.category)
+                              handleRunPlayground()
+                            }}
+                            className='font-num rounded-md border border-border/80 bg-background px-2 py-0.5 text-[10.5px] text-foreground transition-colors hover:border-[var(--brand-clay)]/60'
+                          >
+                            {b.category} ({b.count})
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 )}
               </CardContent>
@@ -893,15 +930,29 @@ function KnowledgeRagWorkspace({
                                   : '未入召回窗'}
                               </strong>
                             </span>
-                            <span>·</span>
-                            <span>
-                              中文 BM25:{' '}
-                              <strong className='text-foreground'>
-                                {hit.bm25_rank != null
-                                  ? `#${hit.bm25_rank} (${hit.bm25_score})`
-                                  : '未入召回窗'}
-                              </strong>
-                            </span>
+                            {hit.es_rank != null ? (
+                              <>
+                                <span>·</span>
+                                <span>
+                                  ES 倒排:{' '}
+                                  <strong className='text-foreground'>
+                                    #{hit.es_rank} ({hit.es_score})
+                                  </strong>
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                <span>·</span>
+                                <span>
+                                  Milvus BM25:{' '}
+                                  <strong className='text-foreground'>
+                                    {hit.bm25_rank != null
+                                      ? `#${hit.bm25_rank} (${hit.bm25_score})`
+                                      : '未入召回窗'}
+                                  </strong>
+                                </span>
+                              </>
+                            )}
                             {hit.rerank_score != null && (
                               <>
                                 <span>·</span>
@@ -915,21 +966,43 @@ function KnowledgeRagWorkspace({
 
                           <HitConfidenceBar hit={hit} />
 
-                          <p className='break-words text-[12px] leading-relaxed text-foreground/90'>
-                            {splitHighlightedSegments(hit.content, retrievalResult.query).map(
-                              (seg, sIdx) =>
-                                seg.highlight ? (
-                                  <mark
-                                    key={sIdx}
-                                    className='rounded-xs bg-[var(--brand-clay-soft)] px-0.5 font-medium text-[var(--brand-clay)]'
-                                  >
-                                    {seg.text}
-                                  </mark>
-                                ) : (
-                                  <Fragment key={sIdx}>{seg.text}</Fragment>
-                                )
-                            )}
-                          </p>
+                          {hit.highlights && hit.highlights.length > 0 ? (
+                            <div className='space-y-1'>
+                              <div className='inline-flex items-center gap-1 rounded bg-[var(--brand-sage-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--brand-sage)]'>
+                                ES 服务端片段高亮摘要
+                              </div>
+                              <p className='break-words text-[12px] leading-relaxed text-foreground/90'>
+                                {parseMarkSegments(hit.highlights.join(' … ')).map((seg, sIdx) =>
+                                  seg.highlight ? (
+                                    <mark
+                                      key={sIdx}
+                                      className='rounded-xs bg-[var(--brand-clay-soft)] px-0.5 font-medium text-[var(--brand-clay)]'
+                                    >
+                                      {seg.text}
+                                    </mark>
+                                  ) : (
+                                    <Fragment key={sIdx}>{seg.text}</Fragment>
+                                  )
+                                )}
+                              </p>
+                            </div>
+                          ) : (
+                            <p className='break-words text-[12px] leading-relaxed text-foreground/90'>
+                              {splitHighlightedSegments(hit.content, retrievalResult.query).map(
+                                (seg, sIdx) =>
+                                  seg.highlight ? (
+                                    <mark
+                                      key={sIdx}
+                                      className='rounded-xs bg-[var(--brand-clay-soft)] px-0.5 font-medium text-[var(--brand-clay)]'
+                                    >
+                                      {seg.text}
+                                    </mark>
+                                  ) : (
+                                    <Fragment key={sIdx}>{seg.text}</Fragment>
+                                  )
+                              )}
+                            </p>
+                          )}
                         </div>
                       )
                     })
@@ -962,10 +1035,10 @@ function KnowledgeRagWorkspace({
             <Card>
               <CardHeader className='pb-3'>
                 <CardTitle className='text-sm font-semibold'>
-                  四路检索消融对比矩阵（Dense vs BM25 vs RRF vs Hybrid+Rerank）
+                  多引擎检索消融对比矩阵（6 路：Milvus 4 路 + ES 倒排 + ES⊕Milvus 跨引擎精排）
                 </CardTitle>
                 <CardDescription className='text-xs'>
-                  同一问题复用单次 Embedding 并发对照 4 种检索方案的 Top-3 召回排序，直观验证「中文术语精确匹配 + 语义理解 + 精排纠偏」的必要性
+                  同一问题复用单次 Embedding 并发对照 6 种检索方案的 Top-3 召回排序，直观验证 Elasticsearch 倒排提权与 Milvus 语义向量跨引擎互补的价值
                 </CardDescription>
               </CardHeader>
               <CardContent className='space-y-3'>
@@ -1000,32 +1073,38 @@ function KnowledgeRagWorkspace({
                     ) : (
                       <GitCompare className='me-1.5 h-3.5 w-3.5' />
                     )}
-                    执行四路消融对比
+                    执行六路消融对比
                   </Button>
                 </div>
               </CardContent>
             </Card>
 
             {compareResult ? (
-              <div className='grid gap-4 md:grid-cols-2 xl:grid-cols-4'>
+              <div className='grid gap-4 md:grid-cols-2 xl:grid-cols-3'>
                 {compareResult.strategies.map((st) => {
                   const isBest = st.mode === 'hybrid_rerank'
+                  const isCrossEngine = st.mode === 'es_milvus_hybrid_rerank'
                   return (
                     <Card
                       key={st.mode}
                       className={cn(
                         'flex flex-col',
-                        isBest && 'border-[var(--brand-clay)]/60 ring-1 ring-[var(--brand-clay)]/20'
+                        (isBest || isCrossEngine) &&
+                          'border-[var(--brand-clay)]/60 ring-1 ring-[var(--brand-clay)]/20'
                       )}
                     >
                       <CardHeader className='border-b border-border/60 pb-3'>
                         <div className='flex items-center justify-between gap-2'>
                           <CardTitle className='text-[13px] font-semibold'>{st.label}</CardTitle>
-                          {isBest && (
+                          {isCrossEngine ? (
+                            <Badge className='bg-[var(--brand-sage)] text-[10px] text-white hover:bg-[var(--brand-sage)]'>
+                              跨引擎异构
+                            </Badge>
+                          ) : isBest ? (
                             <Badge className='bg-[var(--brand-clay)] text-[10px] text-white hover:bg-[var(--brand-clay)]'>
                               生产推荐
                             </Badge>
-                          )}
+                          ) : null}
                         </div>
                         <CardDescription className='text-[11px]'>{st.subtitle}</CardDescription>
                         <div className='font-num flex items-center justify-between pt-1 text-[11px] text-muted-foreground'>
@@ -1061,9 +1140,11 @@ function KnowledgeRagWorkspace({
                                     ? `Rerank ${(h.rerank_score * 100).toFixed(1)}%`
                                     : st.mode === 'dense_only'
                                       ? `Cosine ${h.dense_score ?? '-'}`
-                                      : st.mode === 'bm25_only'
-                                        ? `BM25 ${h.bm25_score ?? '-'}`
-                                        : `RRF ${h.rrf_score}`}
+                                      : st.mode === 'es_bm25'
+                                        ? `ES ${h.es_score ?? '-'}`
+                                        : st.mode === 'bm25_only'
+                                          ? `BM25 ${h.bm25_score ?? '-'}`
+                                          : `RRF ${h.rrf_score}`}
                                 </span>
                               </div>
                               <p className='line-clamp-3 break-words text-[11px] leading-relaxed text-muted-foreground'>
@@ -1085,7 +1166,7 @@ function KnowledgeRagWorkspace({
                     点击「执行四路消融对比」，同屏比对 Dense 向量、中文 BM25、RRF 粗排与 BGE Rerank 精排效果差异
                   </p>
                   <Button size='sm' onClick={() => compareMutation.mutate(query)}>
-                    立即运行四路对比
+                    立即运行六路对比
                   </Button>
                 </CardContent>
               </Card>

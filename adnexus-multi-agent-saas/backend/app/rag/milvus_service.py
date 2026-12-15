@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import logging
 import math
@@ -381,6 +382,9 @@ class MilvusHybridRAGService:
             "rank_delta": 0,
             "rerank_score": None,
             "reranked": False,
+            "es_rank": None,
+            "es_score": None,
+            "highlights": [],
         }
 
     async def diagnostic_retrieve(
@@ -393,9 +397,18 @@ class MilvusHybridRAGService:
         category_filter: str | None = None,
         precomputed_embed: tuple[list[float], str, float] | None = None,
     ) -> dict[str, Any]:
-        """白盒诊断检索：支持 4 种检索模式、阶段耗时拆解与双路召回/精排跃迁追踪."""
+        """白盒诊断检索：支持 6 种检索模式（含 ES 倒排 & ES+Milvus 跨引擎异构 RRF+Rerank）及自动优雅降级."""
+        from app.rag.es_service import es_service
+
         self.ensure_collection()
-        valid_modes = {"hybrid_rerank", "hybrid_rrf", "dense_only", "bm25_only"}
+        valid_modes = {
+            "hybrid_rerank",
+            "hybrid_rrf",
+            "dense_only",
+            "bm25_only",
+            "es_bm25",
+            "es_milvus_hybrid_rerank",
+        }
         if mode not in valid_modes:
             mode = "hybrid_rerank"
 
@@ -405,7 +418,84 @@ class MilvusHybridRAGService:
 
         t_total_start = time.perf_counter()
 
-        # Stage 1: Embedding
+        # 独立分支 1：纯 Elasticsearch 倒排（Title^3 + 短语提权 + Highlight + Terms Agg）
+        if mode == "es_bm25":
+            t_es = time.perf_counter()
+            es_res = await es_service.search_knowledge_chunks(
+                query,
+                top_k=recall_limit,
+                visibility_filter=visibility_filter,
+                category_filter=category_filter,
+            )
+            recall_ms = round((time.perf_counter() - t_es) * 1000, 1)
+            if not es_res.get("online"):
+                fb = await self.diagnostic_retrieve(
+                    query=query,
+                    runtime_cfg=runtime_cfg,
+                    mode="bm25_only",
+                    top_k=top_k,
+                    visibility_filter=visibility_filter,
+                    category_filter=category_filter,
+                )
+                fb["mode"] = "es_bm25"
+                fb["es_online"] = False
+                fb["es_fallback"] = True
+                return fb
+
+            es_hits_raw = es_res.get("hits") or []
+            candidates = [
+                {
+                    "id": h.get("es_id"),
+                    "doc_id": h["doc_id"],
+                    "doc_title": h["doc_title"],
+                    "category": h["category"],
+                    "visibility": h["visibility"],
+                    "chunk_index": h["chunk_index"],
+                    "content": h["content"],
+                    "rrf_score": 0.0,
+                    "dense_rank": None,
+                    "dense_score": None,
+                    "bm25_rank": None,
+                    "bm25_score": None,
+                    "es_rank": h["es_rank"],
+                    "es_score": h["es_score"],
+                    "highlights": h.get("highlights") or [],
+                    "coarse_rank": h["es_rank"],
+                    "final_rank": h["es_rank"],
+                    "rank_delta": 0,
+                    "rerank_score": None,
+                    "reranked": False,
+                }
+                for h in es_hits_raw
+            ]
+            final_hits = [dict(c) for c in candidates[:top_k]]
+            for f_idx, hit in enumerate(final_hits, start=1):
+                hit["final_rank"] = f_idx
+                hit["rank_delta"] = 0
+
+            total_ms = round((time.perf_counter() - t_total_start) * 1000, 1)
+            return {
+                "query": query,
+                "mode": "es_bm25",
+                "embed_source": "es-cjk-standard-bm25",
+                "rerank_used": False,
+                "recall_count": len(candidates),
+                "dense_recall_count": 0,
+                "bm25_recall_count": 0,
+                "es_recall_count": len(candidates),
+                "es_online": True,
+                "es_fallback": False,
+                "category_buckets": es_res.get("category_buckets") or [],
+                "timings": {
+                    "embed_ms": 0.0,
+                    "recall_ms": recall_ms,
+                    "rerank_ms": 0.0,
+                    "total_ms": total_ms,
+                },
+                "hits": final_hits,
+            }
+
+        # Stage 1: Embedding（除纯 BM25 / ES BM25 外）
         embed_ms = 0.0
         embed_source = "bm25-lexical-only"
         query_vec: list[float] | None = None
@@ -417,6 +507,160 @@ class MilvusHybridRAGService:
                 vecs, embed_source = await self.embed_texts([query], runtime_cfg)
                 query_vec = vecs[0]
                 embed_ms = round((time.perf_counter() - t_emb) * 1000, 1)
+
+        # 独立分支 2：ES 倒排 ⊕ Milvus Dense HNSW 跨引擎 RRF 融合 + Cross-Encoder 精排
+        if mode == "es_milvus_hybrid_rerank" and query_vec is not None:
+            t_rec = time.perf_counter()
+
+            def _run_milvus_dense():
+                return self.client.search(
+                    collection_name=self.collection_name,
+                    data=[query_vec],
+                    anns_field="dense_vector",
+                    filter=filter_expr,
+                    search_params={"metric_type": "COSINE", "params": {"ef": 64}},
+                    limit=recall_limit,
+                    output_fields=output_fields,
+                )
+
+            d_res, es_res = await asyncio.gather(
+                asyncio.to_thread(_run_milvus_dense),
+                es_service.search_knowledge_chunks(
+                    query,
+                    top_k=recall_limit,
+                    visibility_filter=visibility_filter,
+                    category_filter=category_filter,
+                ),
+            )
+            recall_ms = round((time.perf_counter() - t_rec) * 1000, 1)
+
+            if not es_res.get("online"):
+                fb = await self.diagnostic_retrieve(
+                    query=query,
+                    runtime_cfg=runtime_cfg,
+                    mode="hybrid_rerank",
+                    top_k=top_k,
+                    visibility_filter=visibility_filter,
+                    category_filter=category_filter,
+                    precomputed_embed=(query_vec, embed_source, embed_ms),
+                )
+                fb["mode"] = "es_milvus_hybrid_rerank"
+                fb["es_online"] = False
+                fb["es_fallback"] = True
+                return fb
+
+            dense_raw = list(d_res[0]) if d_res else []
+            es_hits_raw = es_res.get("hits") or []
+            fused_map: dict[tuple[str, int], dict[str, Any]] = {}
+            rrf_k = 60
+
+            for d_rank, hit in enumerate(dense_raw, start=1):
+                entity = hit.get("entity") or {}
+                d_id = str(entity.get("doc_id", ""))
+                c_idx = int(entity.get("chunk_index", 0) or 0)
+                key = (d_id, c_idx)
+                d_score = round(float(hit.get("distance", 0.0)), 4)
+                entry = fused_map.get(key)
+                if entry is None:
+                    entry = {
+                        "id": hit.get("id"),
+                        "doc_id": d_id,
+                        "doc_title": str(entity.get("doc_title", "")),
+                        "category": str(entity.get("category", "")),
+                        "visibility": str(entity.get("visibility", "internal")),
+                        "chunk_index": c_idx,
+                        "content": str(entity.get("content", "")),
+                        "rrf_score": 0.0,
+                        "dense_rank": d_rank,
+                        "dense_score": d_score,
+                        "bm25_rank": None,
+                        "bm25_score": None,
+                        "es_rank": None,
+                        "es_score": None,
+                        "highlights": [],
+                        "coarse_rank": d_rank,
+                        "final_rank": d_rank,
+                        "rank_delta": 0,
+                        "rerank_score": None,
+                        "reranked": False,
+                    }
+                    fused_map[key] = entry
+                entry["rrf_score"] += 1.0 / (rrf_k + d_rank)
+
+            for e_hit in es_hits_raw:
+                d_id = str(e_hit.get("doc_id", ""))
+                c_idx = int(e_hit.get("chunk_index", 0) or 0)
+                key = (d_id, c_idx)
+                e_rank = int(e_hit["es_rank"])
+                entry = fused_map.get(key)
+                if entry is None:
+                    entry = {
+                        "id": e_hit.get("es_id"),
+                        "doc_id": d_id,
+                        "doc_title": e_hit["doc_title"],
+                        "category": e_hit["category"],
+                        "visibility": e_hit["visibility"],
+                        "chunk_index": c_idx,
+                        "content": e_hit["content"],
+                        "rrf_score": 0.0,
+                        "dense_rank": None,
+                        "dense_score": None,
+                        "bm25_rank": None,
+                        "bm25_score": None,
+                        "es_rank": e_rank,
+                        "es_score": e_hit["es_score"],
+                        "highlights": e_hit.get("highlights") or [],
+                        "coarse_rank": e_rank,
+                        "final_rank": e_rank,
+                        "rank_delta": 0,
+                        "rerank_score": None,
+                        "reranked": False,
+                    }
+                    fused_map[key] = entry
+                else:
+                    entry["es_rank"] = e_rank
+                    entry["es_score"] = e_hit["es_score"]
+                    entry["highlights"] = e_hit.get("highlights") or []
+                entry["rrf_score"] += 1.0 / (rrf_k + e_rank)
+
+            candidates = sorted(fused_map.values(), key=lambda x: x["rrf_score"], reverse=True)[:recall_limit]
+            for idx, cand in enumerate(candidates, start=1):
+                cand["rrf_score"] = round(float(cand["rrf_score"]), 4)
+                cand["coarse_rank"] = idx
+
+            t_rr = time.perf_counter()
+            final_hits, rerank_used = (
+                await self.rerank_documents(query, candidates, top_k, runtime_cfg)
+                if candidates
+                else ([], False)
+            )
+            rerank_ms = round((time.perf_counter() - t_rr) * 1000, 1)
+            for f_idx, hit in enumerate(final_hits, start=1):
+                coarse_rank = int(hit.get("coarse_rank") or f_idx)
+                hit["final_rank"] = f_idx
+                hit["rank_delta"] = coarse_rank - f_idx
+
+            total_ms = round((time.perf_counter() - t_total_start) * 1000, 1)
+            return {
+                "query": query,
+                "mode": "es_milvus_hybrid_rerank",
+                "embed_source": embed_source,
+                "rerank_used": rerank_used,
+                "recall_count": len(candidates),
+                "dense_recall_count": len(dense_raw),
+                "bm25_recall_count": 0,
+                "es_recall_count": len(es_hits_raw),
+                "es_online": True,
+                "es_fallback": False,
+                "category_buckets": es_res.get("category_buckets") or [],
+                "timings": {
+                    "embed_ms": embed_ms,
+                    "recall_ms": recall_ms,
+                    "rerank_ms": rerank_ms,
+                    "total_ms": total_ms,
+                },
+                "hits": final_hits,
+            }
 
         # Stage 2: Milvus Recall (Dense / BM25 / RRF Hybrid)
         t_rec = time.perf_counter()
@@ -519,6 +763,10 @@ class MilvusHybridRAGService:
             "recall_count": len(candidates),
             "dense_recall_count": len(dense_raw),
             "bm25_recall_count": len(bm25_raw),
+            "es_recall_count": 0,
+            "es_online": False,
+            "es_fallback": False,
+            "category_buckets": [],
             "timings": {
                 "embed_ms": embed_ms,
                 "recall_ms": recall_ms,
@@ -536,7 +784,7 @@ class MilvusHybridRAGService:
         visibility_filter: str | None = None,
         category_filter: str | None = None,
     ) -> dict[str, Any]:
-        """并发语义下的四路消融对比：复用单次 Query Embedding 对比 Dense / BM25 / RRF / Hybrid+Rerank."""
+        """并发语义下的 6 路多引擎消融对比：复用单次 Query Embedding 对比 Milvus 4 路 + ES 倒排 + ES/Milvus 跨引擎精排."""
         t0 = time.perf_counter()
         vecs, embed_source = await self.embed_texts([query], runtime_cfg)
         embed_ms = round((time.perf_counter() - t0) * 1000, 1)
@@ -544,11 +792,15 @@ class MilvusHybridRAGService:
 
         strategies: list[dict[str, Any]] = []
         strategy_defs = [
-            ("dense_only", "仅 bge-m3 稠密向量", "纯粹语义相似度（COSINE）"),
-            ("bm25_only", "仅中文 BM25 全文", "精确关键词与专业术语词频匹配"),
-            ("hybrid_rrf", "Milvus RRF 混合粗排", "Dense + BM25 双路 RRF(k=60) 融合"),
-            ("hybrid_rerank", "混合检索 + Rerank 精排", "双路 RRF 召回 + bge-reranker-v2-m3 精排"),
+            ("dense_only", "仅 bge-m3 稠密向量", "Milvus HNSW 纯粹语义相似度（COSINE）"),
+            ("bm25_only", "仅 Milvus BM25 全文", "向量库内置中文稀疏 BM25 匹配"),
+            ("es_bm25", "仅 Elasticsearch 倒排", "ES 8.17 Title^3 + 短语提权 + 高亮"),
+            ("hybrid_rrf", "Milvus RRF 混合粗排", "Dense + Milvus BM25 双路 RRF(k=60)"),
+            ("hybrid_rerank", "Milvus 混合 + Rerank 精排", "Milvus 双路 RRF + bge-reranker-v2-m3 精排"),
+            ("es_milvus_hybrid_rerank", "ES+Milvus 跨引擎异构 + Rerank", "ES 倒排 ⊕ Milvus Dense → RRF → Rerank"),
         ]
+        es_online = False
+        category_buckets: list[dict[str, Any]] = []
         for mode_key, label, subtitle in strategy_defs:
             res = await self.diagnostic_retrieve(
                 query=query,
@@ -557,8 +809,12 @@ class MilvusHybridRAGService:
                 top_k=top_k,
                 visibility_filter=visibility_filter,
                 category_filter=category_filter,
-                precomputed_embed=precomputed if mode_key != "bm25_only" else None,
+                precomputed_embed=precomputed if mode_key not in ("bm25_only", "es_bm25") else None,
             )
+            if res.get("es_online"):
+                es_online = True
+            if res.get("category_buckets") and not category_buckets:
+                category_buckets = res["category_buckets"]
             strategies.append(
                 {
                     "mode": mode_key,
@@ -566,6 +822,8 @@ class MilvusHybridRAGService:
                     "subtitle": subtitle,
                     "embed_source": res["embed_source"],
                     "rerank_used": res["rerank_used"],
+                    "es_online": res.get("es_online", False),
+                    "es_fallback": res.get("es_fallback", False),
                     "recall_count": res["recall_count"],
                     "timings": res["timings"],
                     "hits": res["hits"],
@@ -576,6 +834,8 @@ class MilvusHybridRAGService:
             "query": query,
             "embed_ms": embed_ms,
             "embed_source": embed_source,
+            "es_online": es_online,
+            "category_buckets": category_buckets,
             "strategies": strategies,
         }
 
