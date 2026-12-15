@@ -72,6 +72,16 @@ flowchart TB
 #### 3. 投放报表、异常流量注入与结算核减对账
 ![投放报表与结算核对](./docs/screenshots/05-reports-risk-monitor.png)
 
+### 演示视频（Demo Videos）
+
+> 以下为 `1280×720` 实机操作录屏（`.webm`），点击即可在 GitHub 在线播放或下载查看：
+
+| 演示场景 | 说明 | 视频文件 |
+| :--- | :--- | :--- |
+| **1. 运营总览 & 商务谈判 HITL** | 展示总览看板跳转智能商务工作台、星辰短剧 75% 破底价 `interrupt()` 特批卡片与五维画像 | [01-hitl-chat-demo.webm](./docs/videos/01-hitl-chat-demo.webm) |
+| **2. 混合 RAG 溯源 & 四路消融** | 展示 SSE 流式角标溯源问答、三阶段耗时瀑布及 Dense / BM25 / RRF / Rerank 四路消融对比 | [02-hybrid-rag-demo.webm](./docs/videos/02-hybrid-rag-demo.webm) |
+| **3. LLMOps 调度中枢 & 结算对账** | 展示 DeepSeek 实时余额、Token 拆解、Multi-Agent 拓扑及投放报表与核减对账单 | [03-orchestrator-reports-demo.webm](./docs/videos/03-orchestrator-reports-demo.webm) |
+
 ---
 
 ## 二、 商务谈判 HITL 与护栏核心时序
