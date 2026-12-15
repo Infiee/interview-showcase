@@ -1,0 +1,30 @@
+schema: spec-driven
+skillsScope: project
+
+context: |
+  项目名称：AdNexus 智联商务通（ad-alliance-agent-saas）—— 面向广告联盟的企业级多 Agent 与 LLMOps SaaS 平台
+  核心技术栈：
+  - 后端：Python 3.12 + FastAPI + LangGraph 1.x (AsyncPostgresSaver) + SQLAlchemy 2.1 Async + Celery 5.4 + uv
+  - 数据与存储：PostgreSQL 18 (原生 uuidv7 + NOBYPASSRLS 强制行级安全隔离) + Redis 8 (Redis Streams 断点续流 / PubSub / Celery) + Milvus v3.0.5 (BAAI/bge-m3 1024维向量 + 中文 BM25 + RRF -> bge-reranker-v2-m3 精排)
+  - 前端：React 19 + TypeScript (Strict, 零 any) + Vite 8 + TanStack Router/Query + Tailwind CSS v4 + Shadcn UI (pnpm)
+  - 可观测与协议：自部署 Langfuse v4 + ClickHouse 26.3 LTS (OTel 全链路追踪 + 12-Case Golden Eval NUMERIC Score) + 标准 MCP (2025-03-26 Streamable HTTP JSON-RPC 2.0, /mcp)
+  架构与安全红线：
+  1. 确定性算价与防越权：凡涉及广告刊例底价、分佣上限与保底条款，必须走 Python/SQL 确定性工具校验，超限必须触发 LangGraph interrupt() 挂起等待主管 Command(resume=...) 审批，严禁仅靠 Prompt 承诺报价。
+  2. 商业机密零泄露：任何面向外部角色、SSE 流或 MCP 工具的输出严禁暴露 channel_floor_quote（内部渠道成本底线），必须经过输入/输出双向安全护栏校验。
+  3. 上下文配对安全：涉及历史消息裁剪或流式任务中止时，必须保证 AIMessage(tool_calls) 与 ToolMessage 成对闭合（repair_dangling_tool_calls），严禁产生孤立工具消息导致模型网关 HTTP 400。
+  4. 多租户内核隔离：所有多租户业务表必须在 PostgreSQL 18 内核层开启 ENABLE/FORCE ROW LEVEL SECURITY 并通过 ad_saas_app 角色执行查询。
+  语言约定：所有 proposal.md、design.md、tasks.md 与 spec.md 说明均使用清晰准确的中文撰写（保留必要的 RFC 2119 大写关键字 MUST / SHALL / MUST NOT 以通过严格语法校验）。
+
+rules:
+  proposal:
+    - "明确变更解决的业务或稳定性痛点（Why）、涉及的 Capability 范围及对多租户 RLS / 商业底价安全的影响"
+    - "标注不纳入本次范围的 Non-Goals，避免过度设计"
+  specs:
+    - "每条 Requirement 正文必须显式包含 RFC 2119 大写规范关键字（MUST、SHALL 或 MUST NOT）"
+    - "严格遵循 '### Requirement: <标题>' 与 '#### Scenario: <场景名>' 层级，并使用 '- **WHEN** ...' 与 '- **THEN** ...' 描述可验证行为"
+  design:
+    - "说明关键架构权衡（Trade-offs）、数据流/状态机时序以及异常降级或断线恢复策略"
+    - "明确涉及的后端模块路径（backend/app/...）与前端特性路径（frontend/src/features/...）"
+  tasks:
+    - "按可独立验证的原子步骤拆分任务清单"
+    - "最后一个验收分组必须包含：前端 pnpm lint && pnpm build（0 errors, 0 warnings）、后端 pytest -v 全量通过以及必要的 adnexus-golden-eval-v1 回归验证"
